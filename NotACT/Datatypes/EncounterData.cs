@@ -40,6 +40,11 @@ public class EncounterData
 
     private List<DateTime> startTimes = new();
 
+    // 上次收尾（Trim＋Title）時 EndTimes 的筆數：同一段結束只收尾一次。
+    private int finalizedEndCount;
+
+    private bool redundantEndLogged;
+
     private string title = ActGlobals.Trans["encounterData-defaultEncounterName"];
 
     private string zoneName;
@@ -462,23 +467,50 @@ public class EncounterData
     }
 
 
+    // 可重複呼叫：每個開始時間最多對應一個結束時間；已對應完就不再加，收尾在同一段結束只做一次。
     public void EndCombat(bool Finalize)
     {
+        var logRedundant = false;
+        int startCount = 0, endCount = 0;
         lock (ActGlobals.ActionDataLock)
         {
             try
             {
                 Active = false;
-                EndTimes.Add(StartTimes[EndTimes.Count] < EndTime ? EndTime : StartTimes[EndTimes.Count]);
-                if (!Finalize) return;
-                Trim();
-                Title = GetStrongestEnemy(ActGlobals.charName)!;
+                var starts = StartTimes;
+                var ends = EndTimes;
+                if (ends.Count < starts.Count)
+                {
+                    var start = starts[ends.Count];
+                    var end = EndTime;
+                    ends.Add(start < end ? end : start);
+                }
+                else if (!redundantEndLogged)
+                {
+                    redundantEndLogged = logRedundant = true;
+                    startCount = starts.Count;
+                    endCount = ends.Count;
+                }
+
+                if (Finalize && finalizedEndCount != ends.Count)
+                {
+                    Trim();
+                    Title = GetStrongestEnemy(ActGlobals.charName)!;
+                    finalizedEndCount = ends.Count;
+                }
             }
             finally
             {
                 MarkChanged();
             }
         }
+
+        // 每場最多一行：回答「修好後重複結束還會不會發生、從哪條執行緒來」。
+        if (logRedundant)
+            ActGlobals.oFormActMain?.PluginLog?.Debug(
+                "[NotAct] 戰鬥已結束又被要求結束一次，略過（開始 {Starts} 筆、結束 {Ends} 筆、收尾 {Finalize}、合併紀錄 {Merged}、執行緒 {Thread}）",
+                startCount, endCount, Finalize, zoneName == ActGlobals.Trans["mergedEncounterTerm-all"],
+                Thread.CurrentThread.Name ?? Environment.CurrentManagedThreadId.ToString());
     }
 
     public void SetAlliesUncached()

@@ -239,12 +239,15 @@ public partial class FormActMain : Form, ISynchronizeInvoke
     public void EndCombat(bool export)
     {
         if (inCombat) inCombat = false;
-        if (ActiveZone?.ActiveEncounter?.Active == true)
+        // 區域與遭遇只讀一次：上面一清 inCombat，解析執行緒就可能換區或開新遭遇，重讀會結束到別場。
+        var zone = ActiveZone;
+        var encounter = zone?.ActiveEncounter;
+        if (encounter?.Active == true)
         {
-            if (ActiveZone.PopulateAll)
-                ActiveZone.Items[0].EndCombat(Finalize: false);
+            if (zone!.PopulateAll)
+                zone.Items[0].EndCombat(Finalize: false);
 
-            ActiveZone.ActiveEncounter.EndCombat(Finalize: true);
+            encounter.EndCombat(Finalize: true);
         }
     }
 
