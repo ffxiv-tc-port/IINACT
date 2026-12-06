@@ -191,7 +191,7 @@ public partial class FormActMain : Form, ISynchronizeInvoke
 
     public void ParseRawLogLine(string logLine)
     {
-        if (WriteLogFile && !DisableWritingPvpLogFile)
+        if (WriteLogFile && !DisableWritingPvpLogFile && !logWriterGaveUp)
             LogQueue.Enqueue(logLine);
         if (BeforeLogLineRead == null || GetDateTimeFromLog == null)
             return;
@@ -392,6 +392,12 @@ public partial class FormActMain : Form, ISynchronizeInvoke
         logWriterThread.Start();
     }
 
+    // 只算連續失敗（寫出成功一輪就歸零）；到上限就停寫並清空佇列，不再無限重開執行緒、佇列也不會只進不出。
+    private const int LogWriterMaxConsecutiveFailures = 8;
+    private const int LogWriterMaxBackoffMs = 60_000;
+    private int logWriterFailures;
+    private volatile bool logWriterGaveUp;
+
     private void LogWriter()
     {
         try
@@ -410,6 +416,7 @@ public partial class FormActMain : Form, ISynchronizeInvoke
                     outputWriter.WriteLine(line);
 
                 outputWriter.Flush();
+                logWriterFailures = 0;
                 Thread.Sleep(500);
             }
         }
@@ -417,8 +424,21 @@ public partial class FormActMain : Form, ISynchronizeInvoke
         catch (ThreadAbortException) { }
         catch (Exception ex)
         {
-            WriteExceptionLog(ex, "StartLogReaderThread failed, restarting thread");
-            StartLogWriterThread();
+            var failures = ++logWriterFailures;
+            if (failures >= LogWriterMaxConsecutiveFailures)
+            {
+                logWriterGaveUp = true;
+                LogQueue.Clear();
+                WriteExceptionLog(ex, $"LogWriter failed {failures} times in a row; stopped writing the log file until IINACT is reloaded");
+                return;
+            }
+
+            WriteExceptionLog(ex, $"LogWriter failed, restarting thread (attempt {failures})");
+            var delayMs = Math.Min(1000L << (failures - 1), LogWriterMaxBackoffMs);
+            for (var waited = 0L; waited < delayMs && pluginActive; waited += 500)
+                Thread.Sleep(500);
+            if (pluginActive)
+                StartLogWriterThread();
         }
     }
 
