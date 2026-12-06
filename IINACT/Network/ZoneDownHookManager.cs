@@ -53,6 +53,16 @@ public unsafe class ZoneDownHookManager : IDisposable
     private const int DiagMaxDetailSlots = 8;
 
     private readonly (ushort Opcode, string Name, int TargetCount)[] actionEffectDiagOpcodes;
+
+    // hook 執行緒上每個 frame 都可能走到的錯誤路徑：節流記錄；壓縮 frame 的通知每次載入只發一次。
+    private readonly ErrorLogThrottle frameErrorThrottle = new();
+    private readonly ErrorLogThrottle nullFrameThrottle = new();
+    private int compressedFrameNotified;
+
+    // 每次載入記一次前幾個 frame 的 Protocol（區域連線預期是 1），給「掛到的是不是區域連線」的判斷用；不據此擋任何 frame。
+    private const int ProtocolDiagFrames = 8;
+    private readonly ushort[] protocolDiag = new ushort[ProtocolDiagFrames];
+    private int protocolDiagCount;
     private int diagBudget = DiagPacketsPerWindow;
     private long diagExhaustedAt;
     private bool diagOkReported;
@@ -323,7 +333,8 @@ public unsafe class ZoneDownHookManager : IDisposable
 	    }
 	    catch (Exception e)
 	    {
-            Plugin.Log.Error(e, "[PacketsFromFrame] Error!");
+            if (frameErrorThrottle.ShouldLog(out var skipped))
+                Plugin.Log.Error(e, "[PacketsFromFrame] Error!" + ErrorLogThrottle.Suffix(skipped));
 	    }
 
         return ret;
@@ -333,7 +344,8 @@ public unsafe class ZoneDownHookManager : IDisposable
     {
         if ((nuint)framePtr == 0)
         {
-            Plugin.Log.Error("null ptr");
+            if (nullFrameThrottle.ShouldLog(out var skipped))
+                Plugin.Log.Error("null ptr" + ErrorLogThrottle.Suffix(skipped));
             return;
         }
         
@@ -342,11 +354,22 @@ public unsafe class ZoneDownHookManager : IDisposable
         var header = headerSpan.Cast<byte, FrameHeader>();
         var span = new Span<byte>(framePtr, (int)header.TotalSize);
         var data = span.Slice(headerSize, (int)header.TotalSize - headerSize);
+
+        if (Volatile.Read(ref protocolDiagCount) < ProtocolDiagFrames)
+        {
+            var slot = Interlocked.Increment(ref protocolDiagCount) - 1;
+            if (slot < ProtocolDiagFrames)
+                protocolDiag[slot] = (ushort)header.Protocol;
+            if (slot == ProtocolDiagFrames - 1)
+                Plugin.Log.Information(
+                    $"[封包框診斷] 本次載入前 {ProtocolDiagFrames} 個 frame 的 Protocol：{string.Join(",", protocolDiag)}（區域連線＝1）");
+        }
         
         // Compression
         if (header.Compression != CompressionType.None)
         {
-            SendNotification($"A frame was compressed.");
+            if (Interlocked.Exchange(ref compressedFrameNotified, 1) == 0)
+                SendNotification($"A frame was compressed.");
             return;
         }
         

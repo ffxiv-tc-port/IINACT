@@ -432,6 +432,8 @@ namespace RainbowMage.OverlayPlugin.EventSources
             }
         }
         
+        private int jobGaugePollFailureLogged;
+
         private void PollJobGauge()
         {
             IJobGauge lastJobGauge = null;
@@ -439,21 +441,30 @@ namespace RainbowMage.OverlayPlugin.EventSources
             {
                 var now = DateTime.Now;
 
-                if (HasSubscriber(JobGaugeChangedEvent))
+                // 這個迴圈沒人觀察：漏出去的例外會讓量表事件整場靜默停止，所以接住、只記第一次，下一輪照常輪詢。
+                try
                 {
-                    var jobGauge = jobGaugeMemory.GetJobGauge();
-
-                    if (jobGauge != null)
+                    if (HasSubscriber(JobGaugeChangedEvent))
                     {
-                        if (!jobGauge.Equals(lastJobGauge))
-                        {
-                            lastJobGauge = jobGauge;
-                            var obj = JObject.FromObject(jobGauge);
-                            obj["type"] = JobGaugeChangedEvent;
+                        var jobGauge = jobGaugeMemory.GetJobGauge();
 
-                            DispatchAndCacheEvent(obj);
+                        if (jobGauge != null)
+                        {
+                            if (!jobGauge.Equals(lastJobGauge))
+                            {
+                                lastJobGauge = jobGauge;
+                                var obj = JObject.FromObject(jobGauge);
+                                obj["type"] = JobGaugeChangedEvent;
+
+                                DispatchAndCacheEvent(obj);
+                            }
                         }
                     }
+                }
+                catch (Exception e)
+                {
+                    if (Interlocked.Exchange(ref jobGaugePollFailureLogged, 1) == 0)
+                        logger.Log(LogLevel.Error, $"PollJobGauge failed; polling continues, later failures are not logged: {e}");
                 }
 
                 // Wait for next poll

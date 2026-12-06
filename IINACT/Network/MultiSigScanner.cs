@@ -312,8 +312,10 @@ public class MultiSigScanner : IDisposable
     /// <returns>The real offset of the found signature.</returns>
     public nint[] ScanText(string signature, int maxAddresses)
     {
-        var mBase = IsCopy ? moduleCopyPtr : TextSectionBase;
-        var scanRet = Scan(mBase, TextSectionSize, signature, maxAddresses);
+        // 複本沒建成（開檔／對映失敗）時不掃：位址 0 起算會讀到不屬於任何東西的記憶體。照「找不到」回報，呼叫端已有對應處理。
+        if (IsCopy && moduleCopyPtr == nint.Zero)
+            throw new KeyNotFoundException($"Module copy is unavailable; can't search for {signature}");
+        var scanRet = Scan(TextSectionBase, TextSectionSize, signature, maxAddresses);
 
         for (int i = 0; i < scanRet.Length; i++)
         {
@@ -541,9 +543,6 @@ public class MultiSigScanner : IDisposable
             0,
             0);
         
-        // .text
-        this.moduleCopyPtr = Marshal.AllocHGlobal(this.Module.ModuleMemorySize);
-        
         unsafe
         {
             if (view.Value == null)
@@ -555,6 +554,8 @@ public class MultiSigScanner : IDisposable
                 return;
             }
             
+            // .text
+            this.moduleCopyPtr = Marshal.AllocHGlobal(this.Module.ModuleMemorySize);
             Buffer.MemoryCopy(
                 (byte*)view.Value,
                 this.moduleCopyPtr.ToPointer(),

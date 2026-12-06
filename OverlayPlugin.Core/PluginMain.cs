@@ -79,10 +79,9 @@ namespace RainbowMage.OverlayPlugin
                 FFXIVExportVariables.Init();
 
                 // 1.b Stuff with state
-                _container.Register(new NativeMethods(_container));
+                // 刻意不建 NativeMethods 與 KeyboardHook 實例：沒有任何使用者，建了只會留下拆不掉的全域 WinEvent hook 與隱藏視窗。
                 _container.Register(new EventDispatcher(_container));
                 _container.Register(new Registry(_container));
-                _container.Register(new KeyboardHook(_container));
 
                 Status = @"Init Phase 1: Config";
                 if (!LoadConfig())

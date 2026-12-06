@@ -479,6 +479,9 @@ public partial class FfxivActPluginWrapper : IDisposable
         refreshSemaphore.Release();
     }
 
+    // 刷新號誌每幀都可能放行一次，同一個錯誤最壞每秒幾十行 ⇒ 節流。
+    private readonly ErrorLogThrottle scanFailureThrottle = new();
+
     private void ScanMemory(CancellationToken token)
     {
         while (!token.IsCancellationRequested)
@@ -528,7 +531,8 @@ public partial class FfxivActPluginWrapper : IDisposable
             }
             catch (Exception ex)
             {
-                Plugin.Log.Error(ex, "[FFXIV_ACT_Plugin] ScanMemory failure");
+                if (scanFailureThrottle.ShouldLog(out var skipped))
+                    Plugin.Log.Error(ex, "[FFXIV_ACT_Plugin] ScanMemory failure" + ErrorLogThrottle.Suffix(skipped));
             }
         }
     }
