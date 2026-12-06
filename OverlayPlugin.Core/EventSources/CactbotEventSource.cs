@@ -8,6 +8,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using Dalamud.Interface.ImGuiFileDialog;
+using Dalamud.Plugin.Services;
 
 namespace RainbowMage.OverlayPlugin.EventSources;
 
@@ -114,24 +115,40 @@ public class CactbotEventSource : EventSourceBase
         });
         RegisterEventHandler("cactbotSaveData", (msg) =>
         {
-            Config.OverlayData[msg["overlay"].ToString()] = msg["data"];
+            var overlay = msg["overlay"]?.ToString();
+            if (overlay == null)
+                return null;
+
+            var data = msg["data"];
+            lock (Config.OverlayDataLock)
+            {
+                if (!OverlayInputGuard.FitsOverlayData(Config.OverlayData, overlay, data))
+                {
+                    OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.SaveDataTooLarge,
+                        "Cactbot: cactbotSaveData rejected: overlay data size limit exceeded");
+                    return new JObject { ["$error"] = "cactbotSaveData rejected: size limit exceeded" };
+                }
+
+                Config.OverlayData[overlay] = data;
+            }
+
             Config.OnUpdateConfig();
             return null;
         });
         RegisterEventHandler("cactbotLoadData", (msg) =>
         {
-            if (Config.OverlayData.ContainsKey(msg["overlay"].ToString()))
-            {
-                var ret = new JObject
-                {
-                    ["data"] = Config.OverlayData[msg["overlay"].ToString()]
-                };
-                return ret;
-            }
-            else
-            {
+            var overlay = msg["overlay"]?.ToString();
+            if (overlay == null)
                 return null;
+
+            JToken data;
+            lock (Config.OverlayDataLock)
+            {
+                if (!Config.OverlayData.TryGetValue(overlay, out data))
+                    return null;
             }
+
+            return new JObject { ["data"] = data };
         });
         RegisterEventHandler("cactbotChooseDirectory", (_) =>
         {
@@ -148,23 +165,40 @@ public class CactbotEventSource : EventSourceBase
         logger.Log(level, "Cactbot: " + msg);
     }
 
+    private static readonly TimeSpan ChooseDirectoryTimeout = TimeSpan.FromMinutes(5);
+
+    // 對話框由框架執行緒開（它在框架執行緒上畫）；被下一次呼叫取代或沒人回應時等到上限就回 null，不佔住池執行緒。
     private string ChooseDirectory()
     {
         var fileDialogManager = container.Resolve<FileDialogManager>();
+        var framework = container.Resolve<IFramework>();
         var semaphore = new SemaphoreSlim(0);
         string chosenFolder = null;
-        fileDialogManager.OpenFolderDialog("Pick a cactbot user folder", (success, path) =>
+        _ = framework.RunOnFrameworkThread(() =>
         {
-            if (!success)
+            try
             {
-                semaphore.Release();
-                return;
+                fileDialogManager.OpenFolderDialog("Pick a cactbot user folder", (success, path) =>
+                {
+                    if (success)
+                        chosenFolder = path;
+                    semaphore.Release();
+                });
             }
-
-            chosenFolder = path;
-            semaphore.Release();
+            catch (Exception e)
+            {
+                Log(LogLevel.Error, "Failed to open folder dialog: " + e.Message);
+                semaphore.Release();
+            }
         });
-        semaphore.Wait();
+
+        if (!semaphore.Wait(ChooseDirectoryTimeout))
+        {
+            OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.ChooseDirectory,
+                "Cactbot: folder dialog got no answer in time; returning no folder");
+            return null;
+        }
+
         return chosenFolder;
     }
 
@@ -503,6 +537,9 @@ public class CactbotEventSource : EventSourceBase
 
     private Dictionary<string, string> GetDataFiles(string url)
     {
+        if (string.IsNullOrEmpty(url))
+            return null;
+
         // Uri is not smart enough to strip the query args here, so we'll do it manually?
         var idx = url.IndexOf('?');
         if (idx > 0)
@@ -510,15 +547,37 @@ public class CactbotEventSource : EventSourceBase
 
         // If file is a remote pointer, load that file explicitly so that the manifest
         // is relative to the pointed to url and not the local file.
-        if (url.StartsWith("file:///"))
+        if (url.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
         {
-            var html = File.ReadAllText(new Uri(url).LocalPath);
-            var match = System.Text.RegularExpressions.Regex.Match(
-                html, @"<meta http-equiv=""refresh"" content=""0; url=(.*)?""\/?>");
-            if (match.Groups.Count > 1)
+            try
             {
+                if (!OverlayInputGuard.TryGetLocalPointerFile(url, out var localPath))
+                {
+                    OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.DataSource,
+                        "Cactbot: data files source ignored: only .html/.htm files on a local drive are read");
+                    return null;
+                }
+
+                var html = File.ReadAllText(localPath);
+                var match = System.Text.RegularExpressions.Regex.Match(
+                    html, @"<meta http-equiv=""refresh"" content=""0; url=(.*)?""\/?>");
+                if (!match.Success)
+                    return null;
                 url = match.Groups[1].Value;
             }
+            catch (Exception e)
+            {
+                Log(LogLevel.Error, "Unable to read pointer file: " + e.Message);
+                return null;
+            }
+        }
+
+        // 只向 http/https 抓；其他 scheme 原本也抓不到（HttpClient 不支援），這裡提早回 null。
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var baseUri) || !OverlayInputGuard.IsHttpUri(baseUri))
+        {
+            OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.DataSource,
+                "Cactbot: data files source ignored: only http/https is fetched");
+            return null;
         }
 
         // TODO: Reimplement
@@ -529,7 +588,7 @@ public class CactbotEventSource : EventSourceBase
         var dataFilePaths = new List<string>();
         try
         {
-            var dataDirManifest = new Uri(new Uri(url), "data/manifest.txt");
+            var dataDirManifest = new Uri(baseUri, "data/manifest.txt");
             var manifestReader = new StringReader(client.GetStringAsync(dataDirManifest).Result);
             for (var line = manifestReader.ReadLine(); line != null; line = manifestReader.ReadLine())
             {
@@ -574,7 +633,9 @@ public class CactbotEventSource : EventSourceBase
             {
                 try
                 {
-                    var filePath = new Uri(new Uri(url), "data/" + dataFilename);
+                    var filePath = new Uri(baseUri, "data/" + dataFilename);
+                    if (!OverlayInputGuard.IsHttpUri(filePath))
+                        continue;
                     fileData[dataFilename] = client.GetStringAsync(filePath).Result;
                     LogInfo("Read file " + dataFilename);
                 }
@@ -592,7 +653,7 @@ public class CactbotEventSource : EventSourceBase
 
     private JObject FetchDataFiles(JObject msg)
     {
-        var result = GetDataFiles(msg["source"].ToString());
+        var result = GetDataFiles(msg["source"]?.ToString());
 
         var output = new JObject
         {
@@ -640,7 +701,7 @@ public class CactbotEventSource : EventSourceBase
             if (overlayName != null)
             {
                 subDir = Path.Combine(topDir, overlayName);
-                if (!Directory.Exists(subDir))
+                if (!OverlayInputGuard.IsUnderDirectory(subDir, topDir) || !Directory.Exists(subDir))
                     subDir = null;
             }
         }
@@ -720,6 +781,13 @@ public class CactbotEventSource : EventSourceBase
     private JObject FetchUserFiles(JObject msg)
     {
         var overlayName = msg.ContainsKey("overlayName") ? msg["overlayName"].ToString() : null;
+        // 只收單一資料夾名稱（cactbot 送的都是 raidboss 這類）；其餘當成沒給，只回頂層檔案。
+        if (overlayName != null && !OverlayInputGuard.IsPlainOverlayName(overlayName))
+        {
+            OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.OverlayName,
+                "Cactbot: cactbotLoadUser overlayName is not a plain folder name; treated as none");
+            overlayName = null;
+        }
         GetUserConfigDirAndFiles(overlayName, out var configDir, out var userFiles);
 
         var response = new JObject

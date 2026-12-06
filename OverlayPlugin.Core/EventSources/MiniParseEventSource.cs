@@ -40,7 +40,19 @@ namespace RainbowMage.OverlayPlugin.EventSources
                 if (key == null)
                     return null;
 
-                Config.OverlayData[key] = msg["data"];
+                var data = msg["data"];
+                lock (Config.OverlayDataLock)
+                {
+                    if (!OverlayInputGuard.FitsOverlayData(Config.OverlayData, key, data))
+                    {
+                        OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.SaveDataTooLarge,
+                            "saveData rejected: overlay data size limit exceeded");
+                        return new JObject { ["$error"] = "saveData rejected: size limit exceeded" };
+                    }
+
+                    Config.OverlayData[key] = data;
+                }
+
                 return null;
             });
 
@@ -50,12 +62,16 @@ namespace RainbowMage.OverlayPlugin.EventSources
                 if (key == null)
                     return null;
 
-                if (!Config.OverlayData.ContainsKey(key))
-                    return null;
+                JToken data;
+                lock (Config.OverlayDataLock)
+                {
+                    if (!Config.OverlayData.TryGetValue(key, out data))
+                        return null;
+                }
 
                 var ret = new JObject();
                 ret["key"] = key;
-                ret["data"] = Config.OverlayData[key];
+                ret["data"] = data;
                 return ret;
             });
 
@@ -74,6 +90,13 @@ namespace RainbowMage.OverlayPlugin.EventSources
                 var file = msg["file"]?.ToString();
                 if (file == null)
                     return null;
+
+                if (!OverlayInputGuard.IsLocalWavFile(file))
+                {
+                    OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.PlaySound,
+                        "playSound ignored: only existing .wav files on a local drive are played");
+                    return null;
+                }
 
                 ActGlobals.oFormActMain.PlaySound(file);
                 return null;
@@ -104,44 +127,12 @@ namespace RainbowMage.OverlayPlugin.EventSources
                 return null;
             });
 
-            RegisterEventHandler("openWebsiteWithWS", (msg) =>
+            // 刻意停用：連線端給的字串不交給行程啟動；這個呼叫在本插件從來沒成功開過網頁，停用不少功能。
+            RegisterEventHandler("openWebsiteWithWS", (_) =>
             {
-                var result = new JObject();
-
-                if (!msg.ContainsKey("url"))
-                {
-                    Log(LogLevel.Error,
-                        "Called openWebsiteWithWS handler without specifying a URL (\"url\" property is missing).");
-                    result["$error"] =
-                        "Called openWebsiteWithWS handler without specifying a URL (\"url\" property is missing).";
-                    return result;
-                }
-
-                var wsServer = container.Resolve<ServerController>();
-
-                if (!wsServer.Running)
-                {
-                    result["$error"] = "WSServer is not running";
-                    return result;
-                }
-
-                try
-                {
-                    var url = wsServer.GetModernUrl(msg["url"].ToString());
-                    var proc = new Process();
-                    proc.StartInfo.Verb = "open";
-                    proc.StartInfo.FileName = url;
-                    proc.Start();
-                }
-                catch (Exception ex)
-                {
-                    Log(LogLevel.Error, $"Failed to to open website: {ex}");
-                    result["$error"] = $"Failed to to open website: {ex}";
-                    return result;
-                }
-
-                result["success"] = true;
-                return result;
+                OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.OpenWebsite,
+                    "openWebsiteWithWS is not supported; request ignored");
+                return new JObject { ["$error"] = "openWebsiteWithWS is not supported" };
             });
 
             ActGlobals.oFormActMain.BeforeLogLineRead +=
