@@ -109,6 +109,9 @@ public sealed class Plugin : IDalamudPlugin
                                                         }));
         
             fetchDeps.GetFfxivPlugin();
+
+            // 在起解析器與 WebSocket 之前取回：背景建 hook 失敗時，這次載入不留下任何已啟動的執行緒或連接埠。
+            ZoneDownHookManager = createZoneDownHookManager.Result;
         
             PluginLogTraceListener = new PluginLogTraceListener();
             Trace.Listeners.Add(PluginLogTraceListener);
@@ -154,7 +157,6 @@ public sealed class Plugin : IDalamudPlugin
             ClientState.EnterPvP += EnterPvP;
             ClientState.LeavePvP += LeavePvP;
 
-            ZoneDownHookManager = createZoneDownHookManager.Result;
             Framework.Update += ParserWatchdog.Tick;
             Framework.Update += CombatPathHourlyStats.Tick;
         }

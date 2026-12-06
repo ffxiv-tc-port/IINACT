@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using Mono.Cecil.Cil;
 
 namespace FetchDependencies;
 
@@ -141,6 +142,12 @@ public class FetchDependencies
             if (!plugin.ApiVersionMatches())
                 return true;
 
+            if (!MemoryPatchApplied(Path.GetDirectoryName(dllPath)!))
+            {
+                SafeInvoke(LogInfo, "[FetchDependencies] 解析依賴 FFXIV_ACT_Plugin 的修補不完整（上次修補中途失敗或被中斷），重新安裝。");
+                return true;
+            }
+
             // Force update if below minimum compatible version regardless of network status
             if (plugin.Version < MinimumVersion)
                 return true;
@@ -152,6 +159,24 @@ public class FetchDependencies
                                                       cancelAfterDelay.Token).Result;
             var remoteVersion = new Version(remoteVersionString);
             return remoteVersion > plugin.Version;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // 主 DLL 的修補標記在第一步就寫，之後任何一步失敗都會留下半套 ⇒ 另以 Memory.dll 的修補是否在位為準
+    // （它在 LogFile 之後寫出、Resource 那步不擲例外，所以它在位＝會擲例外的步驟全做完了）。
+    private static bool MemoryPatchApplied(string dependenciesDir)
+    {
+        var path = Path.Combine(dependenciesDir, "FFXIV_ACT_Plugin.Memory.dll");
+        if (!File.Exists(path)) return false;
+        try
+        {
+            using var memory = new TargetAssembly(path);
+            var run = memory.GetMethod("System.Void FFXIV_ACT_Plugin.Memory.ScanMemory::Run(System.Object)");
+            return run.HasBody && run.Body.Instructions.Count > 0 && run.Body.Instructions[0].OpCode == OpCodes.Ret;
         }
         catch
         {

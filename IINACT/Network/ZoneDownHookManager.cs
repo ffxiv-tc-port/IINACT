@@ -71,6 +71,7 @@ public unsafe class ZoneDownHookManager : IDisposable
         var gameRegion = Machina.FFXIV.Headers.Opcodes.OpcodeManager.Instance.GameRegion;
         var isGlobal = gameRegion == Machina.FFXIV.GameRegion.Global;
         isTraditionalChinese = gameRegion == Machina.FFXIV.GameRegion.TraditionalChinese;
+        var unsupportedVersion = false;
 
         if (isGlobal && VersionConstants.Constants.ContainsKey(version))
         {
@@ -80,17 +81,18 @@ public unsafe class ZoneDownHookManager : IDisposable
         else if (isTraditionalChinese)
         {
             // 台服 = 國際服 7.3 世代演算法（Unscrambler73）；opcode 與取模數逐版本寫在 TcObfuscationTables。
-            // 表上沒有的版本一律不解混淆：用錯版本的 opcode 會把別種封包 XOR 壞，比不解更糟。
+            // 表上沒有的版本不掛 hook：opcode 與金鑰都沒驗過，餵進去的只會是錯的戰鬥資料。
             var (tcTableOffset, tcTableSize) = TryDiscoverOpcodeKeyTable(multiScanner, moduleBase);
             TcObfuscationTables.TryGetValue(version, out var tcTable);
             if (tcTable == null)
             {
                 Plugin.Log.Warning(
                     $"[ZoneDownHookManager] 台服遊戲版本 {version} 不在本版 IINACT 的解混淆表內" +
-                    $"（已知：{string.Join("、", TcObfuscationTables.Keys)}）——本次載入完全不做解混淆。" +
-                    "Machina 的台服 opcode 表也沒有對這個版本驗證過，戰鬥數值解析大概率不正確，要等 IINACT 更新。");
-                SendNotification("Game version ?? is not supported by this IINACT build yet. Combat parsing will be wrong until IINACT is updated.".Loc(version));
+                    $"（已知：{string.Join("、", TcObfuscationTables.Keys)}）——本次載入不掛封包 hook，戰鬥解析暫停，要等 IINACT 更新。" +
+                    "其餘功能照常載入。");
+                SendNotification("Game version ?? is not supported by this IINACT build yet, so combat parsing is paused until IINACT is updated.".Loc(version));
                 tcTableSize = 0;
+                unsupportedVersion = true;
             }
             else if (tcTableSize != tcTable.KeyTableEntries * 4)
             {
@@ -129,6 +131,8 @@ public unsafe class ZoneDownHookManager : IDisposable
         }
 
         actionEffectDiagOpcodes = BuildActionEffectDiagOpcodes(versionConstants);
+        if (unsupportedVersion)
+            return;
         if (actionEffectDiagOpcodes.Length == 0)
             Plugin.Log.Information(
                 "[效果解密診斷] 沒有任何可監看的 ActionEffect opcode（opcode 表全回 0）——不會有診斷輸出");
