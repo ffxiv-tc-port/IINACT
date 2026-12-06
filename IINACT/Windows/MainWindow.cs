@@ -116,7 +116,7 @@ public class MainWindow : Window, IDisposable
         }
 
         var selectedOverlay = OverlayPresets?[selectedOverlayIndex];
-        Uri.TryCreate($"ws://{Server?.Address}:{Server?.Port}/ws", UriKind.Absolute, out var webSocketServer);
+        Uri.TryCreate($"ws://{Server?.ClientAddress}:{Server?.Port}/ws", UriKind.Absolute, out var webSocketServer);
         var overlayUri = selectedOverlay?.ToOverlayUri(webSocketServer);
         var overlayUriString = overlayUri?.ToString() ?? "<Error generating URI>".Loc();
 

@@ -27,7 +27,11 @@ public class ServerController
     public string? Address => Server?.Address;
     public int? Port => Server?.Port;
     public bool Secure => false;
-    public Uri Uri => new($"{(Secure ? "wss" : "ws")}://{Address}:{Port}");
+    // 伺服器還沒建出來時沒有位址，回 null（不要組出 ws://: 讓 Uri 建構子擲）。
+    public Uri? Uri => Address == null || Port == null ? null : new($"{(Secure ? "wss" : "ws")}://{Address}:{Port}");
+
+    // 綁全部介面時給本機用的位址；與 GetModernUrl 同一條規則。
+    public string? ClientAddress => Address == "0.0.0.0" ? "127.0.0.1" : Address;
 
     public void Stop()
     {
@@ -69,8 +73,9 @@ public class ServerController
 
             var address = Config.WSServerIP == "*" ? IPAddress.Any : IPAddress.Parse(Config.WSServerIP);
 
+            // 刻意不開 OptionReuseAddress：開了的話同埠可以再綁一份，殘留的舊伺服器與新的並存、連線分給誰不確定。
+            // Windows 上舊連線停在 TIME_WAIT 時不開它也綁得上，停止再啟動不受影響。
             Server = new OverlayServer(address, Config.WSServerPort, Container);
-            Server.OptionReuseAddress = true;
             
             Server.Start();
 

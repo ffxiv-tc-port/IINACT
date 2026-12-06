@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using System.Collections.Concurrent;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -14,6 +15,11 @@ namespace RainbowMage.OverlayPlugin.WebSocket;
 internal class OverlaySession : WsSession
 {
     private static int callbackFailureLogged;
+
+    // 每次載入、每個不同的 Origin 記一行，給「要不要限制來源」的判斷用；不擋任何連線。數量設上限，避免被灌爆 log。
+    private const int MaxLoggedOrigins = 32;
+    private static readonly ConcurrentDictionary<string, byte> loggedOrigins = new();
+    private static int originOverflowLogged;
 
     private EventDispatcher Dispatcher { get; }
     private FFXIVRepository Repository { get; }
@@ -32,6 +38,7 @@ internal class OverlaySession : WsSession
         try
         {
             Logger.Log(LogLevel.Debug, $"Overlay WebSocket session with Id {Id} connected!");
+            LogOriginOnce(request);
 
             switch (request.Url)
             {
@@ -93,6 +100,44 @@ internal class OverlaySession : WsSession
         {
             ReportCallbackFailure(nameof(OnError), ex);
         }
+    }
+
+    private void LogOriginOnce(HttpRequest request)
+    {
+        string? origin = null;
+        for (var i = 0; i < request.Headers; i++)
+        {
+            var (name, value) = request.Header(i);
+            if (string.Equals(name, "Origin", StringComparison.OrdinalIgnoreCase))
+            {
+                origin = value;
+                break;
+            }
+        }
+
+        origin = string.IsNullOrWhiteSpace(origin) ? "無" : SanitizeForLog(origin);
+        if (loggedOrigins.ContainsKey(origin))
+            return;
+        if (loggedOrigins.Count >= MaxLoggedOrigins)
+        {
+            if (Interlocked.Exchange(ref originOverflowLogged, 1) == 0)
+                Logger.Log(LogLevel.Info, $"疊加層連線來源已記 {MaxLoggedOrigins} 種，之後的新來源不再記");
+            return;
+        }
+        if (loggedOrigins.TryAdd(origin, 0))
+            Logger.Log(LogLevel.Info, $"疊加層連線來源（Origin）：{origin}（路徑 {SanitizeForLog((request.Url ?? "").Split('?')[0])}；每次載入每種來源只記一次）");
+    }
+
+    private static string SanitizeForLog(string value)
+    {
+        var builder = new StringBuilder(Math.Min(value.Length, 200));
+        foreach (var c in value)
+        {
+            if (builder.Length >= 200)
+                break;
+            builder.Append(char.IsControl(c) ? '?' : c);
+        }
+        return builder.ToString();
     }
 
     // ObjectDisposedException 不算失敗（連線正在關閉）；其餘整個插件生命週期只記第一次，連線照常繼續。

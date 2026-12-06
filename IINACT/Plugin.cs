@@ -24,6 +24,8 @@ public sealed class Plugin : IDalamudPlugin
     private const string EndEncCommandName = "/endenc";
     // 只在載入失敗時用：等背景建 hook 的上限，逾時改由背景完成時收回。
     private const int ZoneDownHookReleaseWaitMs = 10_000;
+    // 卸載時等 OverlayPlugin 背景初始化跑完的上限；它在尾端才啟動 WebSocket，先拆再啟動＝連接埠留在卸載後的插件上。
+    private const int OverlayPluginInitWaitMs = 15_000;
     public readonly WindowSystem WindowSystem = new("IINACT");
     
     internal IDalamudPluginInterface PluginInterface { get; }
@@ -50,6 +52,7 @@ public sealed class Plugin : IDalamudPlugin
     private CombatPathHourlyStats CombatPathHourlyStats { get; } = new();
     private RainbowMage.OverlayPlugin.PluginMain OverlayPlugin { get; set; }
     private RainbowMage.OverlayPlugin.WebSocket.ServerController? WebSocketServer { get; set; }
+    private Task? overlayPluginInit;
     internal string OverlayPluginStatus => OverlayPlugin.Status;
     private PluginLogTraceListener PluginLogTraceListener { get; }
     private HttpClient HttpClient { get; }
@@ -185,6 +188,10 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        if (overlayPluginInit is { IsCompleted: false } init && !init.Wait(OverlayPluginInitWaitMs))
+            Log.Warning($"[卸載] OverlayPlugin 的背景初始化 {OverlayPluginInitWaitMs / 1000} 秒內沒跑完，照常拆除；" +
+                        "它若之後才啟動 WebSocket，連接埠會被佔用到重開遊戲。");
+
         OverlayPlugin.DeInitPlugin();
         TextToSpeechProvider.Dispose();
         Trace.Listeners.Remove(PluginLogTraceListener);
@@ -240,18 +247,26 @@ public sealed class Plugin : IDalamudPlugin
         container.Register(overlayPlugin);
         Advanced_Combat_Tracker.ActGlobals.oFormActMain.OverlayPluginContainer = container;
         
-        Task.Run(() =>
+        // 沒人觀察這個 Task 的結果 ⇒ 例外在這裡接住並記下，否則初始化失敗只會留在未觀察的 Task 上。
+        overlayPluginInit = Task.Run(() =>
         {
-            overlayPlugin.InitPlugin(PluginInterface.ConfigDirectory.FullName);
+            try
+            {
+                overlayPlugin.InitPlugin(PluginInterface.ConfigDirectory.FullName);
 
-            var registry = container.Resolve<RainbowMage.OverlayPlugin.Registry>();
-            MainWindow.OverlayPresets = registry.OverlayTemplates;
-            WebSocketServer = container.Resolve<RainbowMage.OverlayPlugin.WebSocket.ServerController>();
-            MainWindow.Server = WebSocketServer;
-            IpcProviders.Server = WebSocketServer;
-            IpcProviders.OverlayIpcHandler = container.Resolve<RainbowMage.OverlayPlugin.Handlers.Ipc.IpcHandlerController>();
-            MainWindow.OverlayPluginConfig = container.Resolve<RainbowMage.OverlayPlugin.IPluginConfig>();
-            MainWindow.OverlayPluginEventConfig = container.Resolve<RainbowMage.OverlayPlugin.EventSources.BuiltinEventConfig>();
+                var registry = container.Resolve<RainbowMage.OverlayPlugin.Registry>();
+                MainWindow.OverlayPresets = registry.OverlayTemplates;
+                WebSocketServer = container.Resolve<RainbowMage.OverlayPlugin.WebSocket.ServerController>();
+                MainWindow.Server = WebSocketServer;
+                IpcProviders.Server = WebSocketServer;
+                IpcProviders.OverlayIpcHandler = container.Resolve<RainbowMage.OverlayPlugin.Handlers.Ipc.IpcHandlerController>();
+                MainWindow.OverlayPluginConfig = container.Resolve<RainbowMage.OverlayPlugin.IPluginConfig>();
+                MainWindow.OverlayPluginEventConfig = container.Resolve<RainbowMage.OverlayPlugin.EventSources.BuiltinEventConfig>();
+            }
+            catch (Exception e)
+            {
+                Log.Error(e, "[OverlayPlugin] 背景初始化失敗；疊加層與 WebSocket 這次載入可能無法使用");
+            }
         });
 
         return overlayPlugin;
