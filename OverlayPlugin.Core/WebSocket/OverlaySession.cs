@@ -16,7 +16,7 @@ internal class OverlaySession : WsSession
 {
     private static int callbackFailureLogged;
 
-    // 每次載入、每個不同的 Origin 記一行，給「要不要限制來源」的判斷用；不擋任何連線。數量設上限，避免被灌爆 log。
+    // 每次載入、每個不同的來源主機記一行，給「要不要限制來源」的判斷用；不擋任何連線。數量設上限，避免被灌爆 log。
     private const int MaxLoggedOrigins = 32;
     private static readonly ConcurrentDictionary<string, byte> loggedOrigins = new();
     private static int originOverflowLogged;
@@ -115,8 +115,8 @@ internal class OverlaySession : WsSession
             }
         }
 
-        origin = string.IsNullOrWhiteSpace(origin) ? "無" : SanitizeForLog(origin);
-        if (loggedOrigins.ContainsKey(origin))
+        var source = OriginHostForLog(origin);
+        if (loggedOrigins.ContainsKey(source))
             return;
         if (loggedOrigins.Count >= MaxLoggedOrigins)
         {
@@ -124,8 +124,25 @@ internal class OverlaySession : WsSession
                 Logger.Log(LogLevel.Info, $"疊加層連線來源已記 {MaxLoggedOrigins} 種，之後的新來源不再記");
             return;
         }
-        if (loggedOrigins.TryAdd(origin, 0))
-            Logger.Log(LogLevel.Info, $"疊加層連線來源（Origin）：{origin}（路徑 {SanitizeForLog((request.Url ?? "").Split('?')[0])}；每次載入每種來源只記一次）");
+        if (loggedOrigins.TryAdd(source, 0))
+            Logger.Log(LogLevel.Info, $"疊加層連線來源主機：{source}（每次載入每種來源只記一次；只記錄、不擋連線）");
+    }
+
+    // 只留主機名：http(s)／ws(s) 記主機；沒有主機的來源（null、file: 等）只記類型；其餘內容一律不記。
+    private static string OriginHostForLog(string? origin)
+    {
+        if (string.IsNullOrWhiteSpace(origin))
+            return "無";
+        origin = origin.Trim();
+        if (string.Equals(origin, "null", StringComparison.OrdinalIgnoreCase))
+            return "null";
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri))
+            return "（無法解析）";
+        var scheme = uri.Scheme.ToLowerInvariant();
+        var isWeb = scheme is "http" or "https" or "ws" or "wss";
+        if (isWeb && !string.IsNullOrEmpty(uri.Host))
+            return SanitizeForLog(uri.Host.ToLowerInvariant());
+        return SanitizeForLog(scheme + ":");
     }
 
     private static string SanitizeForLog(string value)
