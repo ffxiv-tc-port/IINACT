@@ -12,6 +12,10 @@ internal class TextToSpeechProvider : IDisposable
     private readonly Configuration configuration;
     private int silencedReported;
     private int disposed;
+    // 每則語音一條池執行緒排在 speechLock 上；疊加層可以連續送，所以設上限，超過就丟掉並只記一次。
+    private const int MaxPendingSpeech = 16;
+    private int pendingSpeech;
+    private int droppedReported;
 
     internal const string FallbackLabel = "Use Google TTS when Windows speech (SAPI) is unavailable";
 
@@ -39,6 +43,13 @@ internal class TextToSpeechProvider : IDisposable
     {
         if (Volatile.Read(ref disposed) != 0)
             return;
+        if (Interlocked.Increment(ref pendingSpeech) > MaxPendingSpeech)
+        {
+            Interlocked.Decrement(ref pendingSpeech);
+            if (Interlocked.Exchange(ref droppedReported, 1) == 0)
+                Plugin.Log.Warning($"TTS: more than {MaxPendingSpeech} messages are waiting to be spoken; extra messages are dropped (further drops are not logged)");
+            return;
+        }
         Task.Run(() =>
         {
             try
@@ -58,6 +69,10 @@ internal class TextToSpeechProvider : IDisposable
                 if (Volatile.Read(ref disposed) == 0)
                     Plugin.Log.Error(ex, $"TTS failed to play back {message}");
             }
+            finally
+            {
+                Interlocked.Decrement(ref pendingSpeech);
+            }
         });
     }
 
@@ -74,13 +89,16 @@ internal class TextToSpeechProvider : IDisposable
         using var waveOut = new WaveOutEvent();
         waveOut.DeviceNumber = configuration.TtsPlaybackDevice;
         waveOut.Init(reader);
+        // 刻意不 using：waveOut 處置時還可能觸發 PlaybackStopped，那時 Set 已處置的事件會在 NAudio 的執行緒上擲例外。
         var waitHandle = new ManualResetEventSlim(false);
+        waveOut.PlaybackStopped += (s, e) => waitHandle.Set();
         
         lock (speechLock)
         {
             waveOut.Play();
-            waveOut.PlaybackStopped += (s, e) => waitHandle.Set();
-            waitHandle.Wait();
+            // 上限＝音檔長度加 5 秒：播放裝置卡住或停止事件沒來時不永遠握著鎖。
+            if (!waitHandle.Wait(reader.TotalTime + TimeSpan.FromSeconds(5)))
+                waveOut.Stop();
         }
     }
     

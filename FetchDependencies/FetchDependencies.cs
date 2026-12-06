@@ -337,10 +337,11 @@ public class FetchDependencies
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ravahn/FFXIV_ACT_Plugin/releases/latest");
             request.Headers.UserAgent.ParseAdd("IINACT/1.0");
-            using var response = HttpClient.Send(request);
+            using var cancelAfterDelay = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var response = HttpClient.Send(request, cancelAfterDelay.Token);
             response.EnsureSuccessStatusCode();
 
-            using var stream = response.Content.ReadAsStream();
+            using var stream = response.Content.ReadAsStream(cancelAfterDelay.Token);
             var json = JsonNode.Parse(stream);
             var downloadUrl = json?["assets"]?[0]?["browser_download_url"]?.ToString();
 
