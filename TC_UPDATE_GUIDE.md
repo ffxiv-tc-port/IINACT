@@ -1,79 +1,19 @@
 # IINACT TC (Traditional Chinese) 版本更新指南
 
-本文件說明在 IINACT upstream 發布新版本（例如升級至 Dalamud API 13 + .NET 10）時，
-維護 TC fork 所需確認的完整步驟。
+本文件說明台服改版（或要跟進 upstream IINACT 某些修補）時，維護 TC fork 需要確認的步驟。
 
 ---
 
-## 一、更新策略
+## 一、二（歷史，已不適用）
 
-TC fork 由兩個子專案組成，各自維護：
-
-```
-你的 machina fork (PlusoneChiang/machina)
-    ├── upstream (ravahn/machina)  ← TC/KR/Global opcodes 來源
-    └── xom (marzent/machina)     ← Global Dalamud + 建置系統
-
-你的 IINACT fork (PlusoneChiang/IINACT)
-    ├── upstream IINACT            ← 最新框架與功能
-    └── machina submodule          ← 指向上面的 machina fork
-```
-
-### 完整更新流程：
-
-```
-【machina 先更新】
-git fetch upstream + git fetch xom
-    ↓
-merge upstream/master（TC/KR/Global opcodes）
-    ↓
-merge xom/dalamud（若有 Dalamud 建置更新）
-    ↓
-降版 machina runtime（若需要）
-    ↓
-push 到 PlusoneChiang/machina
-
-【IINACT 再更新】
-取得最新 upstream IINACT
-    ↓
-降版 IINACT 框架與 runtime（若 TC Dalamud 尚未跟進）
-    ↓
-還原 TC 專屬修改（本文件 Step 3）
-    ↓
-更新 machina submodule 指向新版
-    ↓
-建置 & 測試
-```
-
----
-
-## 二、框架降版（從 API 14/Net10 → API 12/Net9）
-
-### 2-1. .NET Runtime 降版
-
-修改以下所有 `.csproj` 的 `<TargetFramework>`：
-
-| 專案 | 路徑 | 改為 |
-|---|---|---|
-| IINACT | `IINACT/IINACT.csproj` | `net9.0-windows` |
-| OverlayPlugin.Core | `OverlayPlugin.Core/OverlayPlugin.Core.csproj` | `net9.0-windows` |
-| OverlayPlugin.Common | `OverlayPlugin.Common/OverlayPlugin.Common.csproj` | `net9.0-windows` |
-| NotACT | `NotACT/NotACT.csproj` | `net9.0-windows` |
-| FetchDependencies | `FetchDependencies/FetchDependencies.csproj` | `net9.0-windows` |
-| Machina | `machina/Machina/Machina.csproj` | `net9.0` |
-| Machina.FFXIV | `machina/Machina.FFXIV/Machina.FFXIV.csproj` | `net9.0` |
-
-> **注意**：Test 專案（`Machina.Tests`、`Machina.FFXIV.Tests`）不影響發布，可保持較新版本。
-
-### 2-2. Dalamud API 版本
-
-修改 `repo.json`：
-
-```json
-"DalamudApiLevel": 12
-```
-
-確認 `DalamudLibPath` 指向的 Dalamud dev 目錄使用正確的 API 12 版本（TC Dalamud fork）。
+> 這兩節原本是 PlusoneChiang fork 時期的流程：從 upstream 合併後把框架降到 Dalamud API 12／.NET 9，
+> machina 走 PlusoneChiang/machina 的三個 remote 合併。**現在不要照做**——降到 API 12 或把語言預設改回英文，
+> 插件會在現行 Dalamud 上載不起來、或解析語言變錯。現況：
+>
+> - repo 在 `ffxiv-tc-port` org，工作分支 `tc-7.30`；Dalamud API 13（`IINACT/IINACT.json` 的 `DalamudApiLevel`）、
+>   `.NET 9`（`net9.0-windows`／`net9.0`）。
+> - machina 子模組指向 `ffxiv-tc-port/machina` 的 `tc-7.30`（`.gitmodules`）。
+> - 台服 opcode 由執行檔離線推導（4-3 節），不必等 upstream 合併。
 
 ---
 
@@ -92,24 +32,24 @@ OpcodeManager.Instance.SetRegion(GameRegion.TraditionalChinese);
 
 確認以下兩處：
 
-**語言映射**（`ClientLanguage` property，約第 136 行）：
+**語言映射**（`ClientLanguage` property）：
 
 ```csharp
 private Language ClientLanguage =>
     dalamudClientLanguage switch
     {
         Dalamud.Game.ClientLanguage.Japanese => Language.Japanese,
-        Dalamud.Game.ClientLanguage.English  => Language.English,
-        Dalamud.Game.ClientLanguage.German   => Language.German,
-        Dalamud.Game.ClientLanguage.French   => Language.French,
-        _ when dalamudClientLanguage.ToString() == "ChineseSimplified"  => Language.Chinese,
-        _ when dalamudClientLanguage.ToString() == "TraditionalChinese" => Language.TraditionalChinese,
-        _ => Language.English
+        Dalamud.Game.ClientLanguage.English => Language.English,
+        Dalamud.Game.ClientLanguage.German => Language.German,
+        Dalamud.Game.ClientLanguage.French => Language.French,
+        _ when dalamudClientLanguage.ToString().Contains("Simplified") => Language.Chinese,
+        _ when dalamudClientLanguage.ToString().Contains("Traditional") => Language.TraditionalChinese,
+        _ => Language.TraditionalChinese
     };
 ```
 
-> **為何用 `.ToString()` 比較**：TC Dalamud fork 有 `ClientLanguage.SimplifiedChinese` 和 `ClientLanguage.TraditionalChinese`，
-> 標準 Dalamud SDK 無這些值，用字串比較可避免編譯期的 enum 衝突。
+> **為何用 `.ToString()` 比較**：TC Dalamud fork 的 `ClientLanguage` 有簡繁中文值，標準 Dalamud SDK 沒有，
+> 用字串比較可避免編譯期的 enum 衝突。預設落在 `TraditionalChinese`（台服 client 的語言值不一定落在前面幾個分支）。
 
 **地區設定**（`SetupSettingsMediator` 方法，約第 165 行）：
 
@@ -145,7 +85,7 @@ ActionEffect   : *(int*)(ipc + 24)         -= baseKey
 
 - 解混淆 opcode、金鑰初始化 opcode、取模數**逐遊戲版本**寫在 `TcObfuscationTables`
   （鍵＝`ffxivgame.ver` 全字串）。改版後新增一筆，舊版本的項目刪掉即可。
-- 版本不在表上 ⇒ **整個不解混淆**＋Warning＋遊戲內通知（用錯版本的 opcode 會把別種封包 XOR 壞，比不解更糟）。
+- 版本不在表上 ⇒ **不掛封包 hook、戰鬥解析暫停**＋Warning＋遊戲內通知（opcode 與金鑰都沒驗過，餵進去只會是錯的戰鬥資料）。
 - 掃到的表長 ≠ 該版取模數 ⇒ 同樣不解混淆（fail-closed）。
 - Machina 表與執行檔推導值不同時，解混淆以推導值為準並寫 Warning（代表 machina 子模組的表過期）。
 
@@ -163,44 +103,13 @@ ActionEffect   : *(int*)(ipc + 24)         -= baseKey
 
 **檔案**：`machina/Machina.FFXIV/Headers/Opcodes/TraditionalChinese.txt`
 
-TC opcodes 由 **ravahn (`upstream/master`)** 維護，與 Korean opcodes 一同更新。
-每次 TC 遊戲版本更新後需更新此檔案。
+每次台服遊戲版本更新後需更新此檔案，值以 4-3 節從執行檔推導的結果為準（ravahn upstream 也有維護，但通常晚幾天，只當對照）。
 
-### 4-1. Machina 三個 Remote 的責任
+### 4-1、4-2（歷史，已不適用）
 
-| Remote | 來源 | 維護內容 |
-|---|---|---|
-| `upstream` | ravahn/machina | `TraditionalChinese.txt` + `Korean.txt` + `Global.txt` + struct 更新 |
-| `xom` | marzent/machina | `Global.txt` Dalamud 版本 + 建置系統（runtime 設定） |
-| `origin` | PlusoneChiang/machina | TC branch = merge 以上兩者 + runtime 降版 |
-
-### 4-2. Machina 更新步驟
-
-```bash
-cd machina
-
-# 取得最新版本
-git fetch upstream   # TC/KR/Global opcodes 來源（最關鍵）
-git fetch xom        # Dalamud 建置系統更新
-
-# 合併 upstream（TC opcodes 在這裡，配合 Korean 一起更新）
-git merge upstream/master
-
-# 合併 xom（若有 Dalamud/建置相關更新）
-git merge xom/dalamud
-
-# 若新版 runtime 升到 net10，降回 net9
-# 修改 Machina.FFXIV/Machina.FFXIV.csproj：net10.0 → net9.0
-# 修改 Machina/Machina.csproj：net10.0 → net9.0
-
-# push 更新
-git push origin tc-7.30
-
-# 回到 IINACT，更新 submodule 指向
-cd ..
-git submodule update --remote machina
-# 或手動 cd machina && git checkout <new_commit>
-```
+> 原本是 machina 三個 remote（ravahn upstream、marzent xom、PlusoneChiang origin）的合併與降版步驟。現在 machina
+> 子模組在 `ffxiv-tc-port/machina` 的 `tc-7.30`：`TraditionalChinese.txt` 照 4-3 節的推導結果直接改，
+> 在子模組 commit 後再更新 IINACT 的 gitlink；不再合併 upstream／xom、也不降版。
 
 ### 4-3. 新版本的 opcode：離線從執行檔推（不必等上游，也不必看封包）
 
@@ -337,20 +246,12 @@ dotnet build IINACT/IINACT.csproj -c Release
 
 ## 八、快速 Checklist
 
-### Machina 更新
-
-- [ ] `git fetch upstream && git fetch xom`
-- [ ] `git merge upstream/master`（TC opcodes 在這裡）
-- [ ] `git merge xom/dalamud`（若有 Dalamud 相關更新）
-- [ ] 若 runtime 升版：`Machina.FFXIV.csproj` + `Machina.csproj` 降回 `net9.0`
-- [ ] `git push origin tc-7.30`
-
 ### IINACT 更新
 
-每次 upstream IINACT 更新後，依序確認：
+台服改版或跟進 upstream 修補後，依序確認：
 
-- [ ] `git submodule update --remote machina`（或手動指向新 machina commit）
-- [ ] `repo.json`：`DalamudApiLevel` = 12
+- [ ] machina 子模組指向 `tc-7.30` 上要用的那顆 commit
+- [ ] `IINACT/IINACT.json`：`DalamudApiLevel` = 13
 - [ ] 所有 `.csproj`：`TargetFramework` = `net9.0-windows` / `net9.0`
 - [ ] `Plugin.cs`：`SetRegion(GameRegion.TraditionalChinese)` 存在
 - [ ] `FfxivActPluginWrapper.cs`：`ClientLanguage` switch 有 `TraditionalChinese` case
