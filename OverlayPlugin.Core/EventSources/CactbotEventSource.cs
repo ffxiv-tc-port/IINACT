@@ -46,6 +46,7 @@ public class CactbotEventSource : EventSourceBase
     private string pcLocale;
     private List<FileSystemWatcher> watchers;
     private static int fileWatcherFailureLogged;
+    private int userDirectoryRejectLogged;
 
     public const string ForceReloadEvent = "onForceReload";
     public const string GameExistsEvent = "onGameExistsEvent";
@@ -752,15 +753,30 @@ public class CactbotEventSource : EventSourceBase
     }
 
 
+    // null＝沒設定，或設定的不是本機磁碟上存在的資料夾（後者每次載入記一行）；呼叫端一律照「沒設定」處理。
+    private string GetUsableUserDirectory()
+    {
+        var configured = Config.UserConfigFile;
+        if (string.IsNullOrEmpty(configured))
+            return null;
+        var problem = OverlayInputGuard.CheckLocalUserDirectory(configured);
+        if (problem == OverlayInputGuard.UserDirectoryProblem.None)
+            return configured;
+        if (Interlocked.Exchange(ref userDirectoryRejectLogged, 1) == 0)
+            LogInfo("Configured cactbot user directory is not usable ({0}); using the default user folder instead", problem.ToString());
+        return null;
+    }
+
     private void GetUserConfigDirAndFiles(string overlayName, out string configDir, out Dictionary<string, string> localFiles)
     {
         localFiles = null;
         configDir = null;
 
-        if (!string.IsNullOrEmpty(Config.UserConfigFile))
+        var userDir = GetUsableUserDirectory();
+        if (userDir != null)
         {
             // Explicit user config directory specified.
-            configDir = Config.UserConfigFile;
+            configDir = userDir;
             localFiles = GetLocalUserFiles(configDir, overlayName);
             return;
         }
@@ -809,7 +825,7 @@ public class CactbotEventSource : EventSourceBase
     private void StartFileWatcher()
     {
         watchers = new List<FileSystemWatcher>();
-        var paths = new List<string> { Config.UserConfigFile };
+        var paths = new List<string> { GetUsableUserDirectory() };
 
         foreach (var path in paths)
         {

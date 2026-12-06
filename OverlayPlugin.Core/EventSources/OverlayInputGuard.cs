@@ -73,6 +73,54 @@ internal static class OverlayInputGuard
         return true;
     }
 
+    internal enum UserDirectoryProblem
+    {
+        None,
+        NotAbsolute,
+        NetworkPath,
+        NotLocalDisk,
+        Missing,
+    }
+
+    // 使用者目錄是疊加層存檔資料裡的一個值 ⇒ 每次使用前驗：本機磁碟上存在的絕對路徑才收，其餘呼叫端退回預設。
+    internal static UserDirectoryProblem CheckLocalUserDirectory(string configured)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(configured))
+                return UserDirectoryProblem.NotAbsolute;
+            if (IsNetworkOrDevicePath(configured))
+                return UserDirectoryProblem.NetworkPath;
+
+            var path = configured;
+            if (Uri.TryCreate(configured, UriKind.Absolute, out var uri))
+            {
+                if (!uri.IsFile)
+                    return UserDirectoryProblem.NotAbsolute;
+                if (uri.IsUnc)
+                    return UserDirectoryProblem.NetworkPath;
+                path = uri.LocalPath;
+            }
+
+            if (IsNetworkOrDevicePath(path))
+                return UserDirectoryProblem.NetworkPath;
+            if (!Path.IsPathFullyQualified(path))
+                return UserDirectoryProblem.NotAbsolute;
+
+            var root = Path.GetPathRoot(path);
+            if (string.IsNullOrEmpty(root))
+                return UserDirectoryProblem.NotAbsolute;
+            if (new DriveInfo(root).DriveType is not (DriveType.Fixed or DriveType.Removable or DriveType.Ram))
+                return UserDirectoryProblem.NotLocalDisk;
+
+            return Directory.Exists(path) ? UserDirectoryProblem.None : UserDirectoryProblem.Missing;
+        }
+        catch (Exception)
+        {
+            return UserDirectoryProblem.NotAbsolute;
+        }
+    }
+
     internal static bool IsLocalWavFile(string file)
     {
         if (string.IsNullOrEmpty(file) || IsNetworkOrDevicePath(file) || !Path.IsPathFullyQualified(file))
