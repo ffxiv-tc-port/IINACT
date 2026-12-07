@@ -24,6 +24,10 @@ public class FetchDependencies
     /// </summary>
     private static readonly KnownPluginZip[] KnownPluginZips =
     {
+        new("3.0.3.7", "F50D6D2EC456BDA1F5492909CB3B0D396E7C218769BD0F56D8FEE95F86D9214C",
+            "https://softwareupdate.xivmac.com/sites/default/files/update_data/IINACT/FFXIV_ACT_Plugin_3.0.3.7.zip"),
+        new("3.0.3.7", "552FC3E3CD23DA680337F6DBC091709312D854C40DAC115C9D319FCB400C688A",
+            "https://github.com/ravahn/FFXIV_ACT_Plugin/releases/download/3.0.3.7/FFXIV_ACT_Plugin_3.0.3.7.zip"),
         new("3.0.3.5", "1A642F5700FF5AE4E3FE55A74D957606A56AC9350275BC69F27236CD4B2BAA92",
             "https://softwareupdate.xivmac.com/sites/default/files/update_data/IINACT/FFXIV_ACT_Plugin_3.0.3.5.zip"),
         new("3.0.3.5", "9E1487831E9B9D89A4452CB75CEC4CBEF578AB43B2246733EB1ECCE03CB28011",
