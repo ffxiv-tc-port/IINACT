@@ -3,6 +3,8 @@ using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using Dalamud.Utility;
 
 namespace RainbowMage.OverlayPlugin
 {
@@ -17,6 +19,10 @@ namespace RainbowMage.OverlayPlugin
 
         [JsonIgnore]
         private string filePath;
+
+        // WriteAllTextSafe 的 <檔名>.tmp 名稱固定、獨占開啟：同一路徑兩個存檔同時進來，後到的會擲例外。
+        [JsonIgnore]
+        private readonly object saveLock = new object();
 
         private bool _followLatestLog;
 
@@ -126,6 +132,44 @@ namespace RainbowMage.OverlayPlugin
             }
         }
 
+        private string[] _WSAllowedOriginSites = Array.Empty<string>();
+
+        // 使用者自己加的疊加層網站。內容視為不可變：要改就換一個新陣列（網路執行緒同時在讀）。
+        public string[] WSAllowedOriginSites
+        {
+            get => _WSAllowedOriginSites;
+            set
+            {
+                _WSAllowedOriginSites = value;
+                isDirty = true;
+            }
+        }
+
+        // 過渡期長度：這段時間內清單外的網站、本機檔案疊加層照舊能連，只提示。
+        private const int OriginGraceDays = 14;
+
+        // UTC。這個時間之後，清單外的疊加層網站一律擋下；建構完成後一定有值。
+        [JsonProperty]
+        public DateTime WSOriginEnforceFrom { get; private set; }
+
+        private bool _WSAllowLocalFileOverlays;
+
+        // 允許來源是 null 的連線（本機檔案疊加層）。框架執行緒寫、網路執行緒讀。
+        public bool WSAllowLocalFileOverlays
+        {
+            get => _WSAllowLocalFileOverlays;
+            set
+            {
+                _WSAllowLocalFileOverlays = value;
+                isDirty = true;
+            }
+        }
+
+        // UTC。這個時間之後，上面的開關沒打開就擋下；建構完成後一定有值。
+        // 起算日和 WSOriginEnforceFrom 分開：那個日期對既有使用者可能已經過了。
+        [JsonProperty]
+        public DateTime WSLocalFileEnforceFrom { get; private set; }
+
         private string _tunnelRegion;
 
         public string TunnelRegion
@@ -214,6 +258,9 @@ namespace RainbowMage.OverlayPlugin
         [JsonIgnore]
         private ILogger logger;
 
+        // 主檔沒讀進來（這一場用的是較舊的 .backup 或預設值）：下次寫入前先另存，另存不成就擲例外、不寫。
+        private bool mainFileUnread;
+
         public PluginConfig(string configPath, TinyIoCContainer container)
         {
             if (configPath == null) throw new Exception("Invalid config path passed to PluginConfig!");
@@ -231,8 +278,14 @@ namespace RainbowMage.OverlayPlugin
             this.UpdateCheck = true;
             this.IsFirstLaunch = true;
 
+            // 讀檔前就要設好：兩份設定檔都讀不進來時用的就是這些值，而「伺服器自動啟動」沒有介面可以改回來。
+            this.WSServerIP = "127.0.0.1";
+            this.WSServerPort = 10501;
+            this.WSServerRunning = true;
+            this.WSServerSSL = false;
+
             var useBackup = true;
-            var initEmpty = false;
+            var freshInstall = false;
 
             if (File.Exists(configPath))
             {
@@ -243,6 +296,7 @@ namespace RainbowMage.OverlayPlugin
                 }
                 catch (Exception ex)
                 {
+                    mainFileUnread = true;
                     logger.Log(LogLevel.Error, "LoadConfig: Failed to load configuration: {0}", ex);
                 }
             }
@@ -268,21 +322,27 @@ namespace RainbowMage.OverlayPlugin
                 }
                 else
                 {
-                    initEmpty = true;
+                    freshInstall = true;
                 }
             }
 
-            if (initEmpty)
-            {
-                this.Overlays = new OverlayConfigList<IOverlayConfig>(logger);
-
-                this.WSServerIP = "127.0.0.1";
-                this.WSServerPort = 10501;
-                this.WSServerRunning = true;
-                this.WSServerSSL = false;
-            }
+            DropNullEventSourceSettings();
 
             this.isDirty = false;
+
+            // 設定檔裡還沒有這個時間＝第一次跑到有允許清單的版本。全新安裝沒有舊習慣要顧，直接生效。
+            if (this.WSOriginEnforceFrom == default)
+            {
+                this.WSOriginEnforceFrom = freshInstall ? DateTime.UtcNow : DateTime.UtcNow.AddDays(OriginGraceDays);
+                this.isDirty = true;
+            }
+
+            // 全新安裝也給過渡期：重裝的使用者可能早就在用本機檔案疊加層。
+            if (this.WSLocalFileEnforceFrom == default)
+            {
+                this.WSLocalFileEnforceFrom = DateTime.UtcNow.AddDays(OriginGraceDays);
+                this.isDirty = true;
+            }
         }
 
         public void MarkDirty()
@@ -295,13 +355,30 @@ namespace RainbowMage.OverlayPlugin
             SaveJson(true);
         }
 
+        // 呼叫端要自己 catch：舊檔驗證後的 .backup 複製、序列化、寫檔都可能擲例外；
+        // 寫檔失敗時主檔維持上一次的完整內容（暫存檔＋換名）。
         public void SaveJson(bool force = false)
+        {
+            lock (saveLock)
+            {
+                SaveJsonLocked(force);
+            }
+        }
+
+        private void SaveJsonLocked(bool force)
         {
             if (!force && !isDirty) return;
 
             // Create a backup of the old config
             if (File.Exists(filePath))
             {
+                if (mainFileUnread)
+                {
+                    var unread = $"{filePath}.bad-{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+                    File.Copy(filePath, unread);
+                    logger.Log(LogLevel.Info, "先前沒讀進來的設定檔已另存為 {0}，接著寫入目前的設定。", Path.GetFileName(unread));
+                }
+
                 // First, make sure it's actually valid.
                 var oldConfigValid = false;
                 try
@@ -325,6 +402,8 @@ namespace RainbowMage.OverlayPlugin
                 }
             }
 
+            mainFileUnread = false;
+
             // Convert Overlays
             OverlayObjects = new List<JObject>();
 
@@ -335,24 +414,27 @@ namespace RainbowMage.OverlayPlugin
                 OverlayObjects.Add(obj);
             }
 
-            using (var stream = new StreamWriter(filePath))
-            {
-                var serializer = new JsonSerializer();
-                serializer.Formatting = Formatting.Indented;
-                serializer.TypeNameHandling = TypeNameHandling.Auto;
-                serializer.Serialize(stream, this);
-            }
+            var text = new StringWriter();
+            var serializer = new JsonSerializer();
+            serializer.Formatting = Formatting.Indented;
+            serializer.TypeNameHandling = TypeNameHandling.Auto;
+            serializer.Serialize(text, this);
+            FilesystemUtil.WriteAllTextSafe(filePath, text.ToString());
 
             isDirty = false;
         }
 
+        // 明寫 null 的欄位一律當成沒寫：保留建構子給的預設值。
         private void LoadJson(string configPath)
         {
+            this.OverlayObjects = new List<JObject>();
+
             using (var stream = new StreamReader(configPath))
             {
                 var reader = new JsonTextReader(stream);
                 var serializer = new JsonSerializer();
                 serializer.TypeNameHandling = TypeNameHandling.Auto;
+                serializer.NullValueHandling = NullValueHandling.Ignore;
                 serializer.Populate(reader, this);
             }
 
@@ -387,6 +469,23 @@ namespace RainbowMage.OverlayPlugin
             }
 
             this.OverlayObjects = overlayLeftOvers;
+        }
+
+        // NullValueHandling 管不到字典的值與 JObject 的內容。契約：之後讀 EventSourceConfigs 的人
+        // 不會拿到 null，頂層屬性不存在就用預設值。
+        private void DropNullEventSourceSettings()
+        {
+            foreach (var (name, settings) in EventSourceConfigs.ToArray())
+            {
+                if (settings == null)
+                {
+                    EventSourceConfigs.Remove(name);
+                    continue;
+                }
+
+                foreach (var property in settings.Properties().Where(p => p.Value.Type == JTokenType.Null).ToArray())
+                    property.Remove();
+            }
         }
 
         public static PluginConfig LoadJson(string path, TinyIoCContainer container)

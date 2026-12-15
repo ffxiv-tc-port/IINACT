@@ -21,7 +21,6 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
-using System.Windows.Forms;
 
 namespace RainbowMage.OverlayPlugin
 {
@@ -32,7 +31,6 @@ namespace RainbowMage.OverlayPlugin
         public string Status { get; private set; }
 
         internal string ConfigPath { get; private set; }
-        private Timer _configSaveTimer;
 
         internal PluginConfig Config { get; private set; }
         internal List<IOverlay> Overlays { get; private set; }
@@ -45,10 +43,6 @@ namespace RainbowMage.OverlayPlugin
             _container = container;
             PluginDirectory = pluginDirectory;
             _logger = logger;
-
-            _configSaveTimer = new Timer();
-            _configSaveTimer.Interval = 300000; // 5 minutes
-            _configSaveTimer.Tick += (o, e) => SaveConfig();
 
             _container.Register(this);
         }
@@ -85,10 +79,9 @@ namespace RainbowMage.OverlayPlugin
                 FFXIVExportVariables.Init();
 
                 // 1.b Stuff with state
-                _container.Register(new NativeMethods(_container));
+                // 刻意不建 NativeMethods 與 KeyboardHook 實例：沒有任何使用者，建了只會留下拆不掉的全域 WinEvent hook 與隱藏視窗。
                 _container.Register(new EventDispatcher(_container));
                 _container.Register(new Registry(_container));
-                _container.Register(new KeyboardHook(_container));
 
                 Status = @"Init Phase 1: Config";
                 if (!LoadConfig())
@@ -185,6 +178,10 @@ namespace RainbowMage.OverlayPlugin
                     _logger.Log(LogLevel.Error, $"Failed to load presets: {ex}");
                 }
 
+                // 內建清單取自上面的範本，所以排在範本載入之後、WebSocket 啟動之前。
+                _container.Register(new OverlayOriginPolicy(_container));
+                SaveNewOriginGracePeriod();
+
 
                 try
                 {
@@ -240,8 +237,8 @@ namespace RainbowMage.OverlayPlugin
                             _container.Resolve<ServerController>().Start();
                         }
 
-                        Status = @"Init Phase 2: Save timer";
-                        _configSaveTimer.Start();
+                        // 刻意不建 5 分鐘自動存檔計時器：原本的 WinForms Timer 在執行緒池上啟動、沒有訊息迴圈，
+                        // 從來不會觸發，卻用 GCHandle 讓卸載後的插件留在記憶體裡。設定照舊在載入與 DeInitPlugin 時存。
 
                         Status = @"Initialised";
                         // Make the log small; startup was successful and there shouldn't be any error message to show.
@@ -258,10 +255,23 @@ namespace RainbowMage.OverlayPlugin
             }
             catch (Exception e)
             {
+                // 刻意不跳 WinForms 對話框：這裡在執行緒池上，沒有訊息迴圈；錯誤只進 log。
                 _logger.Log(LogLevel.Error, "InitPlugin: {0}", e.ToString());
-                MessageBox.Show(e.ToString());
                 FailWithLog();
                 throw;
+            }
+        }
+
+        // 過渡期的起算時間要當場落地，不然沒正常卸載就會每次重新起算。
+        private void SaveNewOriginGracePeriod()
+        {
+            try
+            {
+                Config.SaveJson();
+            }
+            catch (Exception ex)
+            {
+                _logger.Log(LogLevel.Error, $"SaveConfig: {ex}");
             }
         }
 
@@ -453,8 +463,8 @@ namespace RainbowMage.OverlayPlugin
             }
             catch (Exception e)
             {
+                // 刻意不跳 WinForms 對話框：卸載時在框架執行緒上存檔，跳框＝遊戲停在模態框直到使用者按掉。
                 _logger.Log(LogLevel.Error, "SaveConfig: {0}", e);
-                MessageBox.Show(e.ToString());
             }
         }
 

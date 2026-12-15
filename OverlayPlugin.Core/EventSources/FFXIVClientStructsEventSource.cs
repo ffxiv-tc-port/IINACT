@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
+using System.Threading;
+using Dalamud.Plugin.Services;
 using Newtonsoft.Json.Linq;
 using RainbowMage.OverlayPlugin.MemoryProcessors.AtkStage;
 using FFXIVClientStructs.FFXIV.Client.UI;
@@ -34,20 +37,49 @@ namespace RainbowMage.OverlayPlugin.EventSources
     public class FFXIVClientStructsEventSource : EventSourceBase
     {
         private readonly IAtkStageMemory atkStageMemory;
+        private readonly IFramework framework;
+        private static readonly TimeSpan FrameworkWaitTimeout = TimeSpan.FromSeconds(1);
+        private int frameworkTimeoutLogged;
 
         public BuiltinEventConfig Config { get; set; }
 
         public FFXIVClientStructsEventSource(TinyIoCContainer container) : base(container)
         {
             atkStageMemory = container.Resolve<IAtkStageMemory>();
+            framework = container.Resolve<IFramework>();
             
             RegisterEventHandler("getFFXIVCSAddonSlow", (msg) =>
             {
                 var key = msg["name"]?.ToString();
-                return key == null ? null : GetAddon(key);
+                return key == null ? null : OnFrameworkThread(() => GetAddon(key));
             });
 
-            RegisterEventHandler("getSortedPartyList", (_) => GetSortedPartyList());
+            RegisterEventHandler("getSortedPartyList", (_) => OnFrameworkThread(GetSortedPartyList));
+        }
+
+        // 這兩支會呼叫遊戲函式、解參考 UI 節點指標，主執行緒同時可能在改 addon ⇒ 本體一律在框架執行緒上跑。
+        // 呼叫端在執行緒池上等，有上限；卸載中 RunOnFrameworkThread 會就地執行＝沒有保護，所以直接回 null。
+        private JObject OnFrameworkThread(Func<JObject> body)
+        {
+            if (framework.IsFrameworkUnloading)
+                return null;
+            if (framework.IsInFrameworkUpdateThread)
+                return body();
+
+            var task = framework.RunOnFrameworkThread(body);
+            try
+            {
+                if (task.Wait(FrameworkWaitTimeout))
+                    return task.Result;
+            }
+            catch (AggregateException e) when (e.InnerException != null)
+            {
+                ExceptionDispatchInfo.Capture(e.InnerException).Throw();
+            }
+
+            if (Interlocked.Exchange(ref frameworkTimeoutLogged, 1) == 0)
+                logger.Log(LogLevel.Warning, "FFXIVClientStructs handler: game thread did not run it within 1 s; returning null (further occurrences are not logged)");
+            return null;
         }
 
         private unsafe JObject GetSortedPartyList()
@@ -63,7 +95,13 @@ namespace RainbowMage.OverlayPlugin.EventSources
 
             partyList.ChocoboCount = addonPartyList.ChocoboCount;
             partyList.MemberCount = addonPartyList.MemberCount;
-            partyList.PartyType = addonPartyList.PartyTypeTextNode->NodeText.ToString();
+            // PartyTypeTextNode 是 addon 上的節點指標，節點尚未建立（開圖中、隊伍列還在初始化）
+            // 時是 null，直接解參考 NodeText 就是 AccessViolation。
+            // 取不到回空字串——與同檔 TextNodeToEntry 對 Name 節點的處理一致，
+            // 送給疊加層的 JSON 少一個欄位值比整個外掛崩掉好。
+            partyList.PartyType = addonPartyList.PartyTypeTextNode == null
+                ? ""
+                : addonPartyList.PartyTypeTextNode->NodeText.ToString();
             partyList.PetCount = addonPartyList.PetCount;
             partyList.TrustCount = addonPartyList.TrustCount;
 

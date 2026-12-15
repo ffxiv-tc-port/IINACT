@@ -191,7 +191,7 @@ public partial class FormActMain : Form, ISynchronizeInvoke
 
     public void ParseRawLogLine(string logLine)
     {
-        if (WriteLogFile && !DisableWritingPvpLogFile)
+        if (WriteLogFile && !DisableWritingPvpLogFile && !logWriterGaveUp)
             LogQueue.Enqueue(logLine);
         if (BeforeLogLineRead == null || GetDateTimeFromLog == null)
             return;
@@ -207,7 +207,7 @@ public partial class FormActMain : Form, ISynchronizeInvoke
     }
 
 
-    public void TTS(string message) => TextToSpeech(message);
+    public void TTS(string message) => TextToSpeech?.Invoke(message);
 
     public void ChangeZone(string ZoneName)
     {
@@ -239,12 +239,15 @@ public partial class FormActMain : Form, ISynchronizeInvoke
     public void EndCombat(bool export)
     {
         if (inCombat) inCombat = false;
-        if (ActiveZone.ActiveEncounter.Active)
+        // 區域與遭遇只讀一次：上面一清 inCombat，解析執行緒就可能換區或開新遭遇，重讀會結束到別場。
+        var zone = ActiveZone;
+        var encounter = zone?.ActiveEncounter;
+        if (encounter?.Active == true)
         {
-            if (ActiveZone.PopulateAll)
-                ActiveZone.Items[0].EndCombat(Finalize: false);
+            if (zone!.PopulateAll)
+                zone.Items[0].EndCombat(Finalize: false);
 
-            ActiveZone.ActiveEncounter.EndCombat(Finalize: true);
+            encounter.EndCombat(Finalize: true);
         }
     }
 
@@ -355,6 +358,29 @@ public partial class FormActMain : Form, ISynchronizeInvoke
         afterActionsQueue.Enqueue(Action);
     }
 
+    public WorkerThreadState LogReaderThreadState => StateOf(logReaderThread);
+    public WorkerThreadState CombatActionThreadState => StateOf(afterActionQueueThread);
+    public int PendingCombatActions => afterActionsQueue.Count;
+
+    private WorkerThreadState StateOf(Thread? thread) =>
+        thread is null || !pluginActive ? WorkerThreadState.NotStarted
+        : thread.IsAlive ? WorkerThreadState.Running : WorkerThreadState.Exited;
+
+    // 只在舊執行緒已經結束時才開新的：兩條同時消費同一個佇列會打亂行序。
+    public bool TryRestartLogReaderThread()
+    {
+        if (LogReaderThreadState != WorkerThreadState.Exited) return false;
+        StartLogReaderThread();
+        return true;
+    }
+
+    public bool TryRestartCombatActionThread()
+    {
+        if (CombatActionThreadState != WorkerThreadState.Exited) return false;
+        StartAfterCombatActionThread();
+        return true;
+    }
+
     private void StartLogWriterThread()
     {
         logWriterThread = new Thread(LogWriter)
@@ -365,6 +391,12 @@ public partial class FormActMain : Form, ISynchronizeInvoke
         };
         logWriterThread.Start();
     }
+
+    // 只算連續失敗（寫出成功一輪就歸零）；到上限就停寫並清空佇列，不再無限重開執行緒、佇列也不會只進不出。
+    private const int LogWriterMaxConsecutiveFailures = 8;
+    private const int LogWriterMaxBackoffMs = 60_000;
+    private int logWriterFailures;
+    private volatile bool logWriterGaveUp;
 
     private void LogWriter()
     {
@@ -384,6 +416,7 @@ public partial class FormActMain : Form, ISynchronizeInvoke
                     outputWriter.WriteLine(line);
 
                 outputWriter.Flush();
+                logWriterFailures = 0;
                 Thread.Sleep(500);
             }
         }
@@ -391,8 +424,21 @@ public partial class FormActMain : Form, ISynchronizeInvoke
         catch (ThreadAbortException) { }
         catch (Exception ex)
         {
-            WriteExceptionLog(ex, "StartLogReaderThread failed, restarting thread");
-            StartLogWriterThread();
+            var failures = ++logWriterFailures;
+            if (failures >= LogWriterMaxConsecutiveFailures)
+            {
+                logWriterGaveUp = true;
+                LogQueue.Clear();
+                WriteExceptionLog(ex, $"LogWriter failed {failures} times in a row; stopped writing the log file until IINACT is reloaded");
+                return;
+            }
+
+            WriteExceptionLog(ex, $"LogWriter failed, restarting thread (attempt {failures})");
+            var delayMs = Math.Min(1000L << (failures - 1), LogWriterMaxBackoffMs);
+            for (var waited = 0L; waited < delayMs && pluginActive; waited += 500)
+                Thread.Sleep(500);
+            if (pluginActive)
+                StartLogWriterThread();
         }
     }
 
@@ -551,4 +597,11 @@ public partial class FormActMain : Form, ISynchronizeInvoke
     {
         pluginActive = false;
     }
+}
+
+public enum WorkerThreadState
+{
+    NotStarted,
+    Running,
+    Exited,
 }

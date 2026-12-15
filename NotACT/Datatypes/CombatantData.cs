@@ -1,4 +1,5 @@
-﻿using static System.String;
+﻿using System.Collections.Immutable;
+using static System.String;
 
 
 namespace Advanced_Combat_Tracker;
@@ -154,14 +155,15 @@ public class CombatantData : IComparable, IEquatable<CombatantData>, IComparable
 
             if (!AllInc.TryGetValue(ActGlobals.Trans["specialAttackTerm-killing"], out var value))
             {
+                // 每次重算都從 0 數：任何受到的攻擊都會讓快取作廢，沿用舊值會重複累加。
+                var deaths = 0;
                 if (AllInc.TryGetValue(ActGlobals.Trans["attackTypeTerm-all"], out value))
                 {
                     foreach (var swing in value.Items)
-                        if (swing.Damage == Dnum.Death)
-                            cachedDeaths++;
+                        if (swing.Damage == Dnum.DeathComparand)
+                            deaths++;
                 }
-                else
-                    cachedDeaths = 0;
+                cachedDeaths = deaths;
             }
             else
                 cachedDeaths = value.Items.Count;
@@ -206,7 +208,7 @@ public class CombatantData : IComparable, IEquatable<CombatantData>, IComparable
             {
                 foreach (var attackType in value.Items)
                 {
-                    if (attackType.Damage == Dnum.Death && (flag || !attackType.Victim.Contains(" ")))
+                    if (attackType.Damage == Dnum.DeathComparand && (flag || !attackType.Victim.Contains(" ")))
                     {
                         cachedKills++;
                     }
@@ -285,10 +287,13 @@ public class CombatantData : IComparable, IEquatable<CombatantData>, IComparable
             var masterSwingTimes = new List<DateTime>(value.Items.Select(i => i.Time));
 
             var fightDuration = TimeSpan.Zero;
-            var lastMasterSwingTime = DateTime.MinValue;
 
             for (var i = 0; i < fightStartTimes.Count; i++)
             {
+                // 🔴 必須宣告在迴圈裡面、每個窗口重置：宣告在外面時每個窗口的第一擊會跟「上一個窗口的最後一擊」
+                // 相減，把兩場拉怪之間的整段空檔算進戰鬥時間（總和退化成「最後一擊 − 最早一擊」），DPS 分母虛增。
+                var lastMasterSwingTime = DateTime.MinValue;
+
                 if (i >= fightEndTimes.Count) continue;
                 var start = fightStartTimes[i];
                 var end = fightEndTimes[i];
@@ -431,6 +436,15 @@ public class CombatantData : IComparable, IEquatable<CombatantData>, IComparable
     public Dictionary<string, DamageTypeData> Items { get; set; }
 
     public SortedList<string, int> Allies { get; set; }
+
+    // Allies 由戰鬥動作執行緒寫入、懸浮視窗更新執行緒讀取；兩邊都經這把鎖，讀端拿到的是某一刻的完整快照。
+    private readonly object alliesLock = new();
+
+    internal ImmutableArray<KeyValuePair<string, int>> SnapshotAllies()
+    {
+        lock (alliesLock)
+            return Allies.ToImmutableArray();
+    }
 
     public Dictionary<string, object> Tags { get; set; } = new();
 
@@ -603,12 +617,10 @@ public class CombatantData : IComparable, IEquatable<CombatantData>, IComparable
         var attackType = GetAttackType(ActGlobals.Trans["attackTypeTerm-all"], DamageTypeDataOutgoingHealing);
         if (attackType != null)
         {
-            foreach (var swing in attackType.Items.Where(swing =>
-                                                             (CountWards || swing.DamageType !=
-                                                              ActGlobals.Trans["specialAttackTerm-wardAbsorb"]) &&
-                                                             (masterSwing == null || (long)swing.Damage >
-                                                              (long)masterSwing.Damage)))
-                masterSwing = swing;
+            foreach (var swing in attackType.Items)
+                if ((CountWards || swing.DamageType != ActGlobals.Trans["specialAttackTerm-wardAbsorb"]) &&
+                    (masterSwing == null || (long)swing.Damage > (long)masterSwing.Damage))
+                    masterSwing = swing;
         }
 
         if (masterSwing == null) return Empty;
@@ -825,11 +837,14 @@ public class CombatantData : IComparable, IEquatable<CombatantData>, IComparable
     public void ModAlly(string Combatant, int Mod)
     {
         if (Name == "Unknown" || Combatant == "UNKNOWN") return;
-        if (!Allies.ContainsKey(Combatant))
-            Allies.Add(Combatant, 0);
+        lock (alliesLock)
+        {
+            if (!Allies.ContainsKey(Combatant))
+                Allies.Add(Combatant, 0);
 
-        if (Mod == 0) return;
-        Allies[Combatant] += Mod;
+            if (Mod == 0) return;
+            Allies[Combatant] += Mod;
+        }
         Parent.SetAlliesUncached();
     }
 

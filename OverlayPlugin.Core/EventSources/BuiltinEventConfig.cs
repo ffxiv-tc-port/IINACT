@@ -1,4 +1,5 @@
-﻿using Newtonsoft.Json.Linq;
+﻿using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 
@@ -123,6 +124,10 @@ namespace RainbowMage.OverlayPlugin.EventSources
         // Data that overlays can save/load via event handlers.
         public Dictionary<string, JToken> OverlayData = new Dictionary<string, JToken>();
 
+        // 疊加層處理器在執行緒池上並行；所有讀寫 OverlayData（含序列化）都要持有這把鎖。
+        [JsonIgnore]
+        internal readonly object OverlayDataLock = new object();
+
         public BuiltinEventConfig()
         {
             this._updateInterval = 1;
@@ -192,7 +197,9 @@ namespace RainbowMage.OverlayPlugin.EventSources
 
         public void SaveConfig(IPluginConfig config)
         {
-            var newObj = JObject.FromObject(this);
+            JObject newObj;
+            lock (OverlayDataLock)
+                newObj = JObject.FromObject(this);
             if (config.EventSourceConfigs.ContainsKey("MiniParse") &&
                 JToken.DeepEquals(config.EventSourceConfigs["MiniParse"], newObj)) return;
             config.EventSourceConfigs["MiniParse"] = newObj;

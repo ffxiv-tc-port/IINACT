@@ -62,11 +62,24 @@ public class Configuration : IPluginConfiguration
     
     public string? SelectedOverlay { get; set; }
 
-    public string GoogleTtsLanguage { get; set; } = "en";
+    private string googleTtsLanguage = "en";
+
+    // The settings window edits this in place, so a null in the config file must not get through.
+    public string GoogleTtsLanguage
+    {
+        get => googleTtsLanguage;
+        set => googleTtsLanguage = value ?? "en";
+    }
     
     public bool ForceGoogleTts { get; set; }
 
+    // Off: when SAPI can't start, stay silent instead of sending the text to Google.
+    public bool GoogleTtsFallback { get; set; }
+
     public int TtsPlaybackDevice { get; set; } = -1;
+
+    // Off: the watchdog only logs; on: it also restarts parser threads that have exited.
+    public bool ParserWatchdogAutoRecover { get; set; }
 
     public void Initialize(IDalamudPluginInterface pluginInterface)
     {

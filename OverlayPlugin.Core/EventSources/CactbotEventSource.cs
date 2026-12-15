@@ -8,6 +8,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using Dalamud.Interface.ImGuiFileDialog;
+using Dalamud.Plugin.Services;
 
 namespace RainbowMage.OverlayPlugin.EventSources;
 
@@ -33,6 +34,9 @@ public class CactbotEventSource : EventSourceBase
     // When true, the update function should reset notify state back to defaults.
     private bool resetNotifyState;
 
+    // 只在快速計時器上讀寫。真＝玩家狀態有變化沒送出（沒人訂閱），快取裡沒有現值。
+    private bool playerEventStale = true;
+
     private System.Timers.Timer fastUpdateTimer;
 
     // Held while the |fast_update_timer_| is running.
@@ -41,6 +45,8 @@ public class CactbotEventSource : EventSourceBase
     private string language;
     private string pcLocale;
     private List<FileSystemWatcher> watchers;
+    private static int fileWatcherFailureLogged;
+    private int userDirectoryRejectLogged;
 
     public const string ForceReloadEvent = "onForceReload";
     public const string GameExistsEvent = "onGameExistsEvent";
@@ -69,16 +75,20 @@ public class CactbotEventSource : EventSourceBase
         RegisterEventTypes(new List<string>()
         {
             "onForceReload",
-            "onGameExistsEvent",
-            "onGameActiveChangedEvent",
             "onLogEvent",
             "onImportLogEvent",
-            "onInCombatChangedEvent",
-            "onZoneChangedEvent",
             "onPlayerDied",
             "onPartyWipe",
-            "onPlayerChangedEvent",
             "onUserFileChanged",
+        });
+        // cactbot 只在頁面載入時要一次狀態（cactbotRequestState），晚連上的頁面要在訂閱當下拿到最後的值。
+        RegisterCachedEventTypes(new List<string>()
+        {
+            GameExistsEvent,
+            GameActiveChangedEvent,
+            InCombatChangedEvent,
+            ZoneChangedEvent,
+            PlayerChangedEvent,
         });
 
         // Broadcast onConfigChanged when a cactbotNotifyConfigChanged message occurs.
@@ -106,24 +116,40 @@ public class CactbotEventSource : EventSourceBase
         });
         RegisterEventHandler("cactbotSaveData", (msg) =>
         {
-            Config.OverlayData[msg["overlay"].ToString()] = msg["data"];
+            var overlay = msg["overlay"]?.ToString();
+            if (overlay == null)
+                return null;
+
+            var data = msg["data"];
+            lock (Config.OverlayDataLock)
+            {
+                if (!OverlayInputGuard.FitsOverlayData(Config.OverlayData, overlay, data))
+                {
+                    OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.SaveDataTooLarge,
+                        "Cactbot: cactbotSaveData rejected: overlay data size limit exceeded");
+                    return new JObject { ["$error"] = "cactbotSaveData rejected: size limit exceeded" };
+                }
+
+                Config.OverlayData[overlay] = data;
+            }
+
             Config.OnUpdateConfig();
             return null;
         });
         RegisterEventHandler("cactbotLoadData", (msg) =>
         {
-            if (Config.OverlayData.ContainsKey(msg["overlay"].ToString()))
-            {
-                var ret = new JObject
-                {
-                    ["data"] = Config.OverlayData[msg["overlay"].ToString()]
-                };
-                return ret;
-            }
-            else
-            {
+            var overlay = msg["overlay"]?.ToString();
+            if (overlay == null)
                 return null;
+
+            JToken data;
+            lock (Config.OverlayDataLock)
+            {
+                if (!Config.OverlayData.TryGetValue(overlay, out data))
+                    return null;
             }
+
+            return new JObject { ["data"] = data };
         });
         RegisterEventHandler("cactbotChooseDirectory", (_) =>
         {
@@ -140,30 +166,46 @@ public class CactbotEventSource : EventSourceBase
         logger.Log(level, "Cactbot: " + msg);
     }
 
+    private static readonly TimeSpan ChooseDirectoryTimeout = TimeSpan.FromMinutes(5);
+
+    // 對話框由框架執行緒開（它在框架執行緒上畫）；被下一次呼叫取代或沒人回應時等到上限就回 null，不佔住池執行緒。
     private string ChooseDirectory()
     {
         var fileDialogManager = container.Resolve<FileDialogManager>();
+        var framework = container.Resolve<IFramework>();
         var semaphore = new SemaphoreSlim(0);
         string chosenFolder = null;
-        fileDialogManager.OpenFolderDialog("Pick a cactbot user folder", (success, path) =>
+        _ = framework.RunOnFrameworkThread(() =>
         {
-            if (!success)
+            try
             {
-                semaphore.Release();
-                return;
+                fileDialogManager.OpenFolderDialog("Pick a cactbot user folder", (success, path) =>
+                {
+                    if (success)
+                        chosenFolder = path;
+                    semaphore.Release();
+                });
             }
-
-            chosenFolder = path;
-            semaphore.Release();
+            catch (Exception e)
+            {
+                Log(LogLevel.Error, "Failed to open folder dialog: " + e.Message);
+                semaphore.Release();
+            }
         });
-        semaphore.Wait();
+
+        if (!semaphore.Wait(ChooseDirectoryTimeout))
+        {
+            OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.ChooseDirectory,
+                "Cactbot: folder dialog got no answer in time; returning no folder");
+            return null;
+        }
+
         return chosenFolder;
     }
 
     public override void LoadConfig(IPluginConfig config)
     {
         Config = CactbotEventSourceConfig.LoadConfig(config, logger);
-        Config.OverlayData ??= new Dictionary<string, JToken>();
     }
 
     public override void SaveConfig(IPluginConfig config)
@@ -302,7 +344,38 @@ public class CactbotEventSource : EventSourceBase
             ["type"] = detail.EventName(),
             ["detail"] = JObject.FromObject(detail)
         };
-        DispatchEvent(ev);
+        if (IsStateEvent(detail.EventName()))
+            DispatchAndCacheEvent(ev);
+        else
+            DispatchEvent(ev);
+    }
+
+    private static bool IsStateEvent(string name) =>
+        name is GameExistsEvent or GameActiveChangedEvent or InCombatChangedEvent or ZoneChangedEvent
+            or PlayerChangedEvent;
+
+    // 給每個 tick 都可能送的事件用：沒有訂閱者時 DispatchEvent 什麼都不送，先判斷就省掉組 JObject；
+    // 有訂閱者時內容不變。只能用在已註冊的事件名（未註冊的名字原本會擲例外，這裡會變成靜默略過）。回傳有沒有送出。
+    private bool DispatchToJsIfSubscribed(JSEvent detail)
+    {
+        if (!HasSubscriber(detail.EventName()))
+            return false;
+        DispatchToJs(detail);
+        return true;
+    }
+
+    // 只在快速計時器上呼叫。沒人訂閱而略過的那次變化不在快取裡：作廢快取，等有人訂閱時補送一次。
+    private void MarkPlayerEventSent(bool sent)
+    {
+        if (sent)
+        {
+            playerEventStale = false;
+        }
+        else if (!playerEventStale)
+        {
+            playerEventStale = true;
+            eventCache[PlayerChangedEvent] = null;
+        }
     }
 
     // Events that we want to update as soon as possible.  Return next time this should be called.
@@ -334,7 +407,9 @@ public class CactbotEventSource : EventSourceBase
 
         // onInCombatChangedEvent: Fires when entering or leaving combat.
         var inActCombat = ActGlobals.oFormActMain.InCombat;
-        var inGameCombat = ffxiv.GetInGameCombat();
+        // 這一次讀不到就沿用上次的狀態，不送出假的「離開戰鬥」。
+        if (!ffxiv.TryGetInGameCombat(out var inGameCombat))
+            inGameCombat = notifyState.InGameCombat ?? false;
         if (!notifyState.InActCombat.HasValue || inActCombat != notifyState.InActCombat ||
             !notifyState.InGameCombat.HasValue || inGameCombat != notifyState.InGameCombat)
         {
@@ -377,23 +452,43 @@ public class CactbotEventSource : EventSourceBase
                 send = true;
             }
 
-            var job = ffxiv.GetJobSpecificData(player.job);
-            if (job != null)
+            if (playerEventStale && HasSubscriber(PlayerChangedEvent))
+                send = true;
+
+            // 職業量表只在真的要送出、或位元組變了要和上次送出的量表比內容時才組成 JObject；
+            // 何時算「有變」、送出的內容與每個 tick 都組 JObject 時相同（量表內容只由職業＋這 8 個位元組決定）。
+            if (ffxiv.TryReadJobSpecificBytes(out var jobBytes) && ffxiv.HasJobSpecificData(player.job))
             {
-                if (send || !JToken.DeepEquals(job, notifyState.JobData))
+                JObject job = null;
+                if (!send && !notifyState.IsJobKey(player.job, jobBytes))
                 {
-                    notifyState.JobData = job;
-                    var ev = new JSEvents.PlayerChangedEvent(player)
+                    job = ffxiv.JobSpecificDataFromBytes(player.job, jobBytes);
+                    notifyState.JobData ??= ffxiv.JobSpecificDataFromBytes(notifyState.JobKeyJob, notifyState.JobKeyBytes);
+                    send = !JToken.DeepEquals(job, notifyState.JobData);
+                }
+
+                if (send)
+                {
+                    var subscribed = HasSubscriber(PlayerChangedEvent);
+                    if (subscribed)
+                        job ??= ffxiv.JobSpecificDataFromBytes(player.job, jobBytes);
+                    notifyState.SetJob(player.job, jobBytes, job);
+                    if (subscribed)
                     {
-                        jobDetail = job
-                    };
-                    DispatchToJs(ev);
+                        var ev = new JSEvents.PlayerChangedEvent(player)
+                        {
+                            jobDetail = job
+                        };
+                        DispatchToJs(ev);
+                    }
+
+                    MarkPlayerEventSent(subscribed);
                 }
             }
             else if (send)
             {
                 // No job-specific data.
-                DispatchToJs(new JSEvents.PlayerChangedEvent(player));
+                MarkPlayerEventSent(DispatchToJsIfSubscribed(new JSEvents.PlayerChangedEvent(player)));
             }
         }
 
@@ -409,7 +504,7 @@ public class CactbotEventSource : EventSourceBase
 
         if (logs.Count > 0)
         {
-            DispatchToJs(new JSEvents.LogEvent(logs));
+            DispatchToJsIfSubscribed(new JSEvents.LogEvent(logs));
             logs.Clear();
         }
 
@@ -442,6 +537,9 @@ public class CactbotEventSource : EventSourceBase
 
     private Dictionary<string, string> GetDataFiles(string url)
     {
+        if (string.IsNullOrEmpty(url))
+            return null;
+
         // Uri is not smart enough to strip the query args here, so we'll do it manually?
         var idx = url.IndexOf('?');
         if (idx > 0)
@@ -449,15 +547,37 @@ public class CactbotEventSource : EventSourceBase
 
         // If file is a remote pointer, load that file explicitly so that the manifest
         // is relative to the pointed to url and not the local file.
-        if (url.StartsWith("file:///"))
+        if (url.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
         {
-            var html = File.ReadAllText(new Uri(url).LocalPath);
-            var match = System.Text.RegularExpressions.Regex.Match(
-                html, @"<meta http-equiv=""refresh"" content=""0; url=(.*)?""\/?>");
-            if (match.Groups.Count > 1)
+            try
             {
+                if (!OverlayInputGuard.TryGetLocalPointerFile(url, out var localPath))
+                {
+                    OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.DataSource,
+                        "Cactbot: data files source ignored: only .html/.htm files on a local drive are read");
+                    return null;
+                }
+
+                var html = File.ReadAllText(localPath);
+                var match = System.Text.RegularExpressions.Regex.Match(
+                    html, @"<meta http-equiv=""refresh"" content=""0; url=(.*)?""\/?>");
+                if (!match.Success)
+                    return null;
                 url = match.Groups[1].Value;
             }
+            catch (Exception e)
+            {
+                Log(LogLevel.Error, "Unable to read pointer file: " + e.Message);
+                return null;
+            }
+        }
+
+        // 只向 http/https 抓；其他 scheme 原本也抓不到（HttpClient 不支援），這裡提早回 null。
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var baseUri) || !OverlayInputGuard.IsHttpUri(baseUri))
+        {
+            OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.DataSource,
+                "Cactbot: data files source ignored: only http/https is fetched");
+            return null;
         }
 
         // TODO: Reimplement
@@ -468,7 +588,7 @@ public class CactbotEventSource : EventSourceBase
         var dataFilePaths = new List<string>();
         try
         {
-            var dataDirManifest = new Uri(new Uri(url), "data/manifest.txt");
+            var dataDirManifest = new Uri(baseUri, "data/manifest.txt");
             var manifestReader = new StringReader(client.GetStringAsync(dataDirManifest).Result);
             for (var line = manifestReader.ReadLine(); line != null; line = manifestReader.ReadLine())
             {
@@ -513,7 +633,9 @@ public class CactbotEventSource : EventSourceBase
             {
                 try
                 {
-                    var filePath = new Uri(new Uri(url), "data/" + dataFilename);
+                    var filePath = new Uri(baseUri, "data/" + dataFilename);
+                    if (!OverlayInputGuard.IsHttpUri(filePath))
+                        continue;
                     fileData[dataFilename] = client.GetStringAsync(filePath).Result;
                     LogInfo("Read file " + dataFilename);
                 }
@@ -531,7 +653,7 @@ public class CactbotEventSource : EventSourceBase
 
     private JObject FetchDataFiles(JObject msg)
     {
-        var result = GetDataFiles(msg["source"].ToString());
+        var result = GetDataFiles(msg["source"]?.ToString());
 
         var output = new JObject
         {
@@ -579,7 +701,7 @@ public class CactbotEventSource : EventSourceBase
             if (overlayName != null)
             {
                 subDir = Path.Combine(topDir, overlayName);
-                if (!Directory.Exists(subDir))
+                if (!OverlayInputGuard.IsUnderDirectory(subDir, topDir) || !Directory.Exists(subDir))
                     subDir = null;
             }
         }
@@ -630,15 +752,30 @@ public class CactbotEventSource : EventSourceBase
     }
 
 
+    // null＝沒設定，或設定的不是本機磁碟上存在的資料夾（後者每次載入記一行）；呼叫端一律照「沒設定」處理。
+    private string GetUsableUserDirectory()
+    {
+        var configured = Config.UserConfigFile;
+        if (string.IsNullOrEmpty(configured))
+            return null;
+        var problem = OverlayInputGuard.CheckLocalUserDirectory(configured);
+        if (problem == OverlayInputGuard.UserDirectoryProblem.None)
+            return configured;
+        if (Interlocked.Exchange(ref userDirectoryRejectLogged, 1) == 0)
+            LogInfo("Configured cactbot user directory is not usable ({0}); using the default user folder instead", problem.ToString());
+        return null;
+    }
+
     private void GetUserConfigDirAndFiles(string overlayName, out string configDir, out Dictionary<string, string> localFiles)
     {
         localFiles = null;
         configDir = null;
 
-        if (!string.IsNullOrEmpty(Config.UserConfigFile))
+        var userDir = GetUsableUserDirectory();
+        if (userDir != null)
         {
             // Explicit user config directory specified.
-            configDir = Config.UserConfigFile;
+            configDir = userDir;
             localFiles = GetLocalUserFiles(configDir, overlayName);
             return;
         }
@@ -659,6 +796,13 @@ public class CactbotEventSource : EventSourceBase
     private JObject FetchUserFiles(JObject msg)
     {
         var overlayName = msg.ContainsKey("overlayName") ? msg["overlayName"].ToString() : null;
+        // 只收單一資料夾名稱（cactbot 送的都是 raidboss 這類）；其餘當成沒給，只回頂層檔案。
+        if (overlayName != null && !OverlayInputGuard.IsPlainOverlayName(overlayName))
+        {
+            OverlayInputGuard.LogOnce(logger, OverlayInputGuard.Reject.OverlayName,
+                "Cactbot: cactbotLoadUser overlayName is not a plain folder name; treated as none");
+            overlayName = null;
+        }
         GetUserConfigDirAndFiles(overlayName, out var configDir, out var userFiles);
 
         var response = new JObject
@@ -680,7 +824,7 @@ public class CactbotEventSource : EventSourceBase
     private void StartFileWatcher()
     {
         watchers = new List<FileSystemWatcher>();
-        var paths = new List<string> { Config.UserConfigFile };
+        var paths = new List<string> { GetUsableUserDirectory() };
 
         foreach (var path in paths)
         {
@@ -710,13 +854,27 @@ public class CactbotEventSource : EventSourceBase
 
             // We only care about file changes. New or renamed files don't matter if we don't have a reference to them
             // and adding a new reference causes an existing file to change.
+            // 跑在 IO 完成回呼上，漏出去的例外＝整個遊戲結束 ⇒ 整段接住、整個插件生命週期只記第一次。
             watcher.Changed += (_, e) =>
             {
-                DispatchEvent(JObject.FromObject(new
+                try
                 {
-                    type = "onUserFileChanged",
-                    file = e.FullPath,
-                }));
+                    DispatchEvent(JObject.FromObject(new
+                    {
+                        type = "onUserFileChanged",
+                        file = e.FullPath,
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    if (Interlocked.Exchange(ref fileWatcherFailureLogged, 1) != 0)
+                        return;
+                    try
+                    {
+                        Log(LogLevel.Error, $"User file watcher failed; later failures are not logged: {ex}");
+                    }
+                    catch { }
+                }
             };
 
             watcher.EnableRaisingEvents = true;
@@ -751,6 +909,22 @@ public class CactbotEventSource : EventSourceBase
         public string ZoneName;
         public JObject JobData = new();
         public FFXIVProcess.EntityData Player;
+
+        // JobKeyValid 時 JobData 是由 (JobKeyJob, JobKeyBytes) 組出的量表；JobData 為 null＝還沒組，要比對時才組。
+        public bool JobKeyValid;
+        public FFXIVProcess.EntityJob JobKeyJob;
+        public ulong JobKeyBytes;
+
+        public bool IsJobKey(FFXIVProcess.EntityJob job, ulong bytes) =>
+            JobKeyValid && JobKeyJob == job && JobKeyBytes == bytes;
+
+        public void SetJob(FFXIVProcess.EntityJob job, ulong bytes, JObject built)
+        {
+            JobData = built;
+            JobKeyValid = true;
+            JobKeyJob = job;
+            JobKeyBytes = bytes;
+        }
     }
 
     private NotifyState notifyState = new();

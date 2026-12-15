@@ -312,8 +312,10 @@ public class MultiSigScanner : IDisposable
     /// <returns>The real offset of the found signature.</returns>
     public nint[] ScanText(string signature, int maxAddresses)
     {
-        var mBase = IsCopy ? moduleCopyPtr : TextSectionBase;
-        var scanRet = Scan(mBase, TextSectionSize, signature, maxAddresses);
+        // 複本沒建成（開檔／對映失敗）時不掃：位址 0 起算會讀到不屬於任何東西的記憶體。照「找不到」回報，呼叫端已有對應處理。
+        if (IsCopy && moduleCopyPtr == nint.Zero)
+            throw new KeyNotFoundException($"Module copy is unavailable; can't search for {signature}");
+        var scanRet = Scan(TextSectionBase, TextSectionSize, signature, maxAddresses);
 
         for (int i = 0; i < scanRet.Length; i++)
         {
@@ -506,7 +508,9 @@ public class MultiSigScanner : IDisposable
 
     private void SetupCopy()
     {
-        var handle = PInvoke.CreateFile(Module.FileName,
+        // handle 與 map 由各自的 SafeHandle 在離開這個方法時各關一次（含提早返回）。
+        // 刻意不對 DangerousGetHandle() 的原始值 CloseHandle：終結器還會再關一次同一個數值，那時它可能已是別人的控制代碼。
+        using var handle = PInvoke.CreateFile(Module.FileName,
                 GenericRead,
                 FILE_SHARE_MODE.FILE_SHARE_READ, 
                 null,
@@ -520,7 +524,7 @@ public class MultiSigScanner : IDisposable
             return;
         }
         
-        var map = PInvoke.CreateFileMapping(handle,
+        using var map = PInvoke.CreateFileMapping(handle,
             null,
             PAGE_PROTECTION_FLAGS.PAGE_READONLY | PAGE_PROTECTION_FLAGS.SEC_IMAGE,
             0,
@@ -539,9 +543,6 @@ public class MultiSigScanner : IDisposable
             0,
             0);
         
-        // .text
-        this.moduleCopyPtr = Marshal.AllocHGlobal(this.Module.ModuleMemorySize);
-        
         unsafe
         {
             if (view.Value == null)
@@ -553,6 +554,8 @@ public class MultiSigScanner : IDisposable
                 return;
             }
             
+            // .text
+            this.moduleCopyPtr = Marshal.AllocHGlobal(this.Module.ModuleMemorySize);
             Buffer.MemoryCopy(
                 (byte*)view.Value,
                 this.moduleCopyPtr.ToPointer(),
@@ -568,9 +571,6 @@ public class MultiSigScanner : IDisposable
         {
             PInvoke.UnmapViewOfFile((MEMORY_MAPPED_VIEW_ADDRESS)view.Value);   
         }
-        Plugin.Log.Debug("[MultiSigScanner] Unmapped. Closing handles.");
-        PInvoke.CloseHandle((HANDLE)handle.DangerousGetHandle());
-        PInvoke.CloseHandle((HANDLE)map.DangerousGetHandle());
-        Plugin.Log.Debug("[MultiSigScanner] Handles closed.");
+        Plugin.Log.Debug("[MultiSigScanner] Unmapped.");
     }
 }

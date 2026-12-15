@@ -28,7 +28,7 @@ namespace RainbowMage.OverlayPlugin.EventSources
                 {
                     try
                     {
-                        result.OverlayData = value.ToObject<Dictionary<string, JToken>>();
+                        result.OverlayData = value.ToObject<Dictionary<string, JToken>>() ?? result.OverlayData;
                     }
                     catch (Exception e)
                     {
@@ -55,7 +55,10 @@ namespace RainbowMage.OverlayPlugin.EventSources
         public void SaveConfig(IPluginConfig pluginConfig)
         {
             _pluginConfig = pluginConfig;
-            pluginConfig.EventSourceConfigs["CactbotESConfig"] = JObject.FromObject(this);
+            JObject obj;
+            lock (OverlayDataLock)
+                obj = JObject.FromObject(this);
+            pluginConfig.EventSourceConfigs["CactbotESConfig"] = obj;
         }
 
         public void OnUpdateConfig()
@@ -68,7 +71,24 @@ namespace RainbowMage.OverlayPlugin.EventSources
             _pluginConfig.Save();
         }
 
-        public Dictionary<string, JToken> OverlayData = null;
+        public Dictionary<string, JToken> OverlayData = new Dictionary<string, JToken>();
+
+        // 疊加層處理器在執行緒池上並行；所有讀寫 OverlayData（含序列化）都要持有這把鎖。
+        [JsonIgnore]
+        internal readonly object OverlayDataLock = new object();
+
+        private JToken GetGeneralOption(string name)
+        {
+            JToken options;
+            lock (OverlayDataLock)
+            {
+                if (!OverlayData.TryGetValue("options", out options))
+                    return null;
+            }
+
+            // 內容由疊加層存進來，不保證是物件。
+            return ((options as JObject)?["general"] as JObject)?[name];
+        }
 
         public DateTime LastUpdateCheck;
 
@@ -77,15 +97,7 @@ namespace RainbowMage.OverlayPlugin.EventSources
         {
             get
             {
-                if (!OverlayData.TryGetValue("options", out var options))
-                    return null;
-                var general = options["general"];
-                if (general == null)
-                    return null;
-                var dir = general["DisplayLanguage"];
-                if (dir == null)
-                    return null;
-                return dir.ToString();
+                return GetGeneralOption("DisplayLanguage")?.ToString();
             }
         }
 
@@ -94,15 +106,7 @@ namespace RainbowMage.OverlayPlugin.EventSources
         {
             get
             {
-                if (!OverlayData.TryGetValue("options", out var options))
-                    return null;
-                var general = options["general"];
-                if (general == null)
-                    return null;
-                var dir = general["CactbotUserDirectory"];
-                if (dir == null)
-                    return null;
-                return dir.ToString();
+                return GetGeneralOption("CactbotUserDirectory")?.ToString();
             }
         }
 
@@ -114,12 +118,7 @@ namespace RainbowMage.OverlayPlugin.EventSources
         {
             get
             {
-                if (!OverlayData.TryGetValue("options", out var options))
-                    return false;
-                var general = options["general"];
-                if (general == null)
-                    return false;
-                var dir = general["ReloadOnFileChange"];
+                var dir = GetGeneralOption("ReloadOnFileChange");
                 if (dir == null)
                     return false;
                 try

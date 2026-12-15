@@ -194,8 +194,10 @@ public class AttackType : IComparable, IEquatable<AttackType>, IComparable<Attac
             long _damage = 0;
             try
             {
-                _damage = Items.Where(masterSwing => (long)masterSwing.Damage > 0).Aggregate(0L,
-                    (current, masterSwing) => (long)(current + masterSwing.Damage));
+                // 與 Where(>0).Aggregate(AddAsDnum) 相同；List 的 foreach 一樣在集合被改時擲 InvalidOperationException。
+                foreach (var masterSwing in Items)
+                    if ((long)masterSwing.Damage > 0)
+                        _damage = Dnum.AddAsDnum(_damage, masterSwing.Damage.Number);
             }
             catch (InvalidOperationException)
             {
@@ -270,7 +272,7 @@ public class AttackType : IComparable, IEquatable<AttackType>, IComparable<Attac
 
             var swings = 0;
             foreach (var t in Items)
-                if (t.Damage != Dnum.Death)
+                if (t.Damage != Dnum.DeathComparand)
                     swings++;
                 else if (Type == ActGlobals.Trans["specialAttackTerm-killing"]) swings++;
 
@@ -286,7 +288,7 @@ public class AttackType : IComparable, IEquatable<AttackType>, IComparable<Attac
         {
             if (missesCached) return cachedMisses;
 
-            var misses = Items.Count(t => t.Damage == Dnum.Miss);
+            var misses = Items.Count(t => t.Damage == Dnum.MissComparand);
             cachedMisses = misses;
             missesCached = true;
             return misses;
@@ -299,7 +301,7 @@ public class AttackType : IComparable, IEquatable<AttackType>, IComparable<Attac
         {
             if (blockedCached) return cachedBlocked;
 
-            var blocked = Items.Count(masterSwing => (long)masterSwing.Damage < -1 && masterSwing.Damage != Dnum.Death);
+            var blocked = Items.Count(masterSwing => (long)masterSwing.Damage < -1 && masterSwing.Damage != Dnum.DeathComparand);
             cachedBlocked = blocked;
             blockedCached = true;
             return blocked;

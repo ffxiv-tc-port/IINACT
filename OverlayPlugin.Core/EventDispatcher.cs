@@ -2,15 +2,19 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using RainbowMage.OverlayPlugin.EventSources;
 
 namespace RainbowMage.OverlayPlugin
 {
     internal class EventDispatcher
     {
         private ILogger _logger;
-        private Dictionary<string, Func<JObject, JToken>> handlers;
-        private Dictionary<string, List<IEventReceiver>> eventFilter;
-        private Dictionary<string, Func<JObject>> stateCallbacks;
+        // handlers／eventFilter／stateCallbacks 只在註冊時整份換新（registrationLock 互斥），讀取端每次呼叫只讀一次欄位，
+        // 拿到的一定是完整的一份：FSW、WebSocket、計時器執行緒可能在別的事件來源還在註冊時就派送。
+        private readonly object registrationLock = new();
+        private volatile Dictionary<string, Func<JObject, JToken>> handlers;
+        private volatile Dictionary<string, List<IEventReceiver>> eventFilter;
+        private volatile Dictionary<string, Func<JObject>> stateCallbacks;
 
         public EventDispatcher(TinyIoCContainer container)
         {
@@ -28,19 +32,28 @@ namespace RainbowMage.OverlayPlugin
 
         public void RegisterHandler(string name, Func<JObject, JToken> handler)
         {
-            if (handlers.ContainsKey(name))
+            lock (registrationLock)
             {
-                throw new Exception(string.Format(Resources.DuplicateHandlerError, name));
-            }
+                if (handlers.ContainsKey(name))
+                {
+                    throw new Exception(string.Format(Resources.DuplicateHandlerError, name));
+                }
 
-            handlers[name] = handler;
+                handlers = new Dictionary<string, Func<JObject, JToken>>(handlers) { [name] = handler };
+            }
         }
 
         public void RegisterEventTypes(List<string> names)
         {
-            foreach (var name in names)
+            lock (registrationLock)
             {
-                eventFilter[name] = new List<IEventReceiver>();
+                var next = new Dictionary<string, List<IEventReceiver>>(eventFilter);
+                foreach (var name in names)
+                {
+                    next[name] = new List<IEventReceiver>();
+                }
+
+                eventFilter = next;
             }
         }
 
@@ -51,42 +64,51 @@ namespace RainbowMage.OverlayPlugin
 
         public void RegisterEventType(string name, Func<JObject> initCallback)
         {
-            eventFilter[name] = new List<IEventReceiver>();
+            lock (registrationLock)
+            {
+                // 先換 stateCallbacks：Subscribe 看得到事件型別時一定也看得到它的初始回呼。
+                if (initCallback != null)
+                {
+                    stateCallbacks = new Dictionary<string, Func<JObject>>(stateCallbacks) { [name] = initCallback };
+                }
 
-            if (initCallback != null)
-                stateCallbacks[name] = initCallback;
+                eventFilter = new Dictionary<string, List<IEventReceiver>>(eventFilter)
+                {
+                    [name] = new List<IEventReceiver>()
+                };
+            }
         }
 
         public void Subscribe(string eventName, IEventReceiver receiver)
         {
-            if (!eventFilter.ContainsKey(eventName))
+            if (!eventFilter.TryGetValue(eventName, out var receivers))
             {
                 Log(LogLevel.Error, Resources.MissingEventSubError, eventName);
                 return;
             }
 
-            if (stateCallbacks.ContainsKey(eventName))
+            if (stateCallbacks.TryGetValue(eventName, out var initCallback))
             {
-                var ev = stateCallbacks[eventName]();
+                var ev = initCallback();
                 if (ev != null) receiver.HandleEvent(ev);
             }
 
-            lock (eventFilter[eventName])
+            lock (receivers)
             {
-                if (!eventFilter[eventName].Contains(receiver))
+                if (!receivers.Contains(receiver))
                 {
-                    eventFilter[eventName].Add(receiver);
+                    receivers.Add(receiver);
                 }
             }
         }
 
         public void Unsubscribe(string eventName, IEventReceiver receiver)
         {
-            if (eventFilter.ContainsKey(eventName))
+            if (eventFilter.TryGetValue(eventName, out var receivers))
             {
-                lock (eventFilter[eventName])
+                lock (receivers)
                 {
-                    eventFilter[eventName].Remove(receiver);
+                    receivers.Remove(receiver);
                 }
             }
         }
@@ -106,25 +128,25 @@ namespace RainbowMage.OverlayPlugin
         // an expensive JObject that would otherwise be thrown away.
         public bool HasSubscriber(string eventName)
         {
-            if (!eventFilter.ContainsKey(eventName))
+            if (!eventFilter.TryGetValue(eventName, out var receivers))
                 return false;
-            lock (eventFilter[eventName])
+            lock (receivers)
             {
-                return eventFilter[eventName].Count > 0;
+                return receivers.Count > 0;
             }
         }
 
         public void DispatchEvent(JObject e)
         {
             var eventType = e["type"].ToString();
-            if (!eventFilter.ContainsKey(eventType))
+            if (!eventFilter.TryGetValue(eventType, out var receivers))
             {
                 throw new Exception(string.Format(Resources.MissingEventDispatchError, eventType));
             }
 
-            lock (eventFilter[eventType])
+            lock (receivers)
             {
-                foreach (var receiver in eventFilter[eventType])
+                foreach (var receiver in receivers)
                 {
                     try
                     {
@@ -138,15 +160,93 @@ namespace RainbowMage.OverlayPlugin
             }
         }
 
+        // LogLine 專用：排在第一個需要 JObject 的接收者之前的 IRawLogLineReceiver 直接拿原始那一行；
+        // JObject 最多組一次，組好之後的接收者（含 IRawLogLineReceiver）一律拿同一份，與 DispatchEvent 相同
+        // （前面的接收者可能改過它，這時不能再用原始字串代替）。
+        public void DispatchLogLine(string eventType, string rawLine, string[] line, Func<string, string[], JObject> build)
+        {
+            if (!eventFilter.TryGetValue(eventType, out var receivers))
+            {
+                throw new Exception(string.Format(Resources.MissingEventDispatchError, eventType));
+            }
+
+            lock (receivers)
+            {
+                JObject e = null;
+                foreach (var receiver in receivers)
+                {
+                    if (e == null && receiver is not IRawLogLineReceiver)
+                        e = build(rawLine, line);
+
+                    try
+                    {
+                        if (e == null)
+                            ((IRawLogLineReceiver)receiver).HandleRawLogLine(rawLine);
+                        else
+                            receiver.HandleEvent(e);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log(LogLevel.Error, Resources.EventHandlerException, eventType, receiver, ex);
+                    }
+                }
+            }
+        }
+
+        // CombatData 專用，派送規則同 DispatchLogLine；序列化結果所有 IRawCombatDataReceiver 共用一份。
+        // data.CanWriteDirect 為假時與 DispatchEvent(data.ToJObject()) 完全相同。
+        public void DispatchCombatData(string eventType, CombatDataSnapshot data)
+        {
+            if (!data.CanWriteDirect)
+            {
+                DispatchEvent(data.ToJObject());
+                return;
+            }
+
+            if (!eventFilter.TryGetValue(eventType, out var receivers))
+            {
+                throw new Exception(string.Format(Resources.MissingEventDispatchError, eventType));
+            }
+
+            lock (receivers)
+            {
+                try
+                {
+                    JObject e = null;
+                    foreach (var receiver in receivers)
+                    {
+                        if (e == null && receiver is not IRawCombatDataReceiver)
+                            e = data.ToJObject();
+
+                        try
+                        {
+                            if (e == null)
+                                ((IRawCombatDataReceiver)receiver).HandleRawCombatData(data);
+                            else
+                                receiver.HandleEvent(e);
+                        }
+                        catch (Exception ex)
+                        {
+                            Log(LogLevel.Error, Resources.EventHandlerException, eventType, receiver, ex);
+                        }
+                    }
+                }
+                finally
+                {
+                    data.ReleaseFrame();
+                }
+            }
+        }
+
         public JToken CallHandler(JObject e)
         {
             var handlerName = e["call"].ToString();
-            if (!handlers.ContainsKey(handlerName))
+            if (!handlers.TryGetValue(handlerName, out var handler))
             {
                 throw new Exception(string.Format(Resources.MissingHandlerError, handlerName));
             }
 
-            var result = handlers[handlerName](e);
+            var result = handler(e);
             if (result != null && result.Type != JTokenType.Object)
             {
                 throw new Exception("Handler response must be an object or null");

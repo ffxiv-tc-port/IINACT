@@ -13,6 +13,10 @@ namespace RainbowMage.OverlayPlugin
         int WSServerPort { get; set; }
         bool WSServerSSL { get; set; }
         bool WSServerRunning { get; set; }
+        string[] WSAllowedOriginSites { get; set; }
+        DateTime WSOriginEnforceFrom { get; }
+        bool WSAllowLocalFileOverlays { get; set; }
+        DateTime WSLocalFileEnforceFrom { get; }
         Version Version { get; set; }
         Dictionary<string, JObject> EventSourceConfigs { get; set; }
 
