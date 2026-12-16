@@ -32,13 +32,30 @@ internal class OverlaySession : WsSession
     }
 
     // 來源只在這裡檢查一次；回 false 時 NetCoreServer 什麼都不送，所以自己回 403 並斷線。
+    // 檢查本身擲例外也當成拒絕；不回應也不斷線的話，連線會停在沒人處理的 HTTP session。
     public override bool OnWsConnecting(HttpRequest request, HttpResponse response)
     {
         try
         {
             if (Origins.Admit(FindHeader(request, "Origin")))
                 return true;
+        }
+        catch (Exception ex)
+        {
+            ReportCallbackFailure(nameof(OnWsConnecting), ex);
+        }
+
+        try
+        {
             SendResponse(response.MakeErrorResponse(403, "This site is not on IINACT's allowed overlay list."));
+        }
+        catch (Exception ex)
+        {
+            ReportCallbackFailure(nameof(OnWsConnecting), ex);
+        }
+
+        try
+        {
             Disconnect();
         }
         catch (Exception ex)
