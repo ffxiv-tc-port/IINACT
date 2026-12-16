@@ -21,9 +21,12 @@ public class ServerController
     private ILogger Logger { get; }
     private OverlayServer? Server { get; set; }
     private IPluginConfig Config { get; }
-    public bool Failed { get; private set; }
-    public Exception? LastException { get; private set; }
-    public bool Running => Server?.IsAccepting ?? false;
+    private bool startFailed;
+    private Exception? lastException;
+    // 接受迴圈放棄時 IsAccepting 仍是 true（只有 Start／Stop 會改它），所以另外看 AcceptFailure。
+    public bool Failed => startFailed || Server?.AcceptFailure != null;
+    public Exception? LastException => Server?.AcceptFailure ?? lastException;
+    public bool Running => Server is { IsAccepting: true, AcceptFailure: null };
     public string? Address => Server?.Address;
     public int? Port => Server?.Port;
     public bool Secure => false;
@@ -41,11 +44,11 @@ public class ServerController
         }
         catch (Exception e)
         {
-            LastException = e;
+            lastException = e;
             Logger.Log(LogLevel.Error, Resources.WSShutdownError, e);
         }
 
-        Failed = false;
+        startFailed = false;
 
         OnStateChanged?.Invoke(null, new StateChangedArgs(false, false));
     }
@@ -63,7 +66,7 @@ public class ServerController
 
     public void Start()
     {
-        Failed = false;
+        startFailed = false;
 
         try
         {
@@ -85,8 +88,8 @@ public class ServerController
         }
         catch (Exception e)
         {
-            Failed = true;
-            LastException = e;
+            startFailed = true;
+            lastException = e;
             Logger.Log(LogLevel.Error, Resources.WSStartFailed, e);
             OnStateChanged?.Invoke(this, new StateChangedArgs(false, true));
         }

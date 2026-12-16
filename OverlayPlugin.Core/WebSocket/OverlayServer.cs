@@ -25,12 +25,25 @@ internal class OverlayServer : WsServer
         Logger = container.Resolve<ILogger>();
     }
 
-    // 這兩個成員是 NetCoreServer 8.0.7 的私有成員，換套件版本時要重驗；對不上的話伺服器會啟動失敗並顯示在設定頁。
+    // 這三個成員是 NetCoreServer 8.0.7 的私有成員（csproj 鎖死此版），換套件版本時要重驗；
+    // 前兩個對不上的話伺服器會啟動失敗並顯示在設定頁，StartAccept 對不上＝第一次接受失敗後停止接受並顯示在設定頁。
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_acceptorEventArg")]
     private static extern ref SocketAsyncEventArgs AcceptorEventArg(TcpServer server);
 
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "OnAsyncCompleted")]
     private static extern void BaseAcceptCompleted(TcpServer server, object? sender, SocketAsyncEventArgs e);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "StartAccept")]
+    private static extern void BaseStartAccept(TcpServer server, SocketAsyncEventArgs e);
+
+    // 連續幾次「連線還沒接到就失敗」（等新連線這一步本身壞了）才放棄接受。
+    private const int MaxAcceptRestartFailures = 3;
+    private const int MaxLoggedAcceptFailures = 20;
+    private int loggedAcceptFailures;
+    private volatile Exception? acceptFailure;
+
+    /// <summary>不再接受新連線的原因；null＝仍在接受或已經停止。</summary>
+    public Exception? AcceptFailure => Stopping ? null : acceptFailure;
 
     protected override void OnStarting()
     {
@@ -52,53 +65,113 @@ internal class OverlayServer : WsServer
     private void OnAcceptCompleted(object? sender, SocketAsyncEventArgs e)
     {
         Socket? accepted = null;
-        var handled = false;
         try
         {
             // 要先取：基底處理完會把 AcceptSocket 清掉、接著等下一條連線。
             accepted = e.AcceptSocket;
             if (!Stopping)
-                BaseAcceptCompleted(this, sender, e);
-            handled = true;
+                AcceptAndResume(sender, e);
         }
         catch (Exception ex)
         {
             if (!Stopping)
-                ReportAcceptFailure(ex);
+                ReportAcceptFailure(ex, "while accepting a connection");
         }
         finally
         {
-            CloseLeftovers(accepted, handled);
+            CloseLeftovers(accepted);
+        }
+    }
+
+    // 基底接到一條就接著等下一條，同步完成時遞迴處理，所以例外可能來自後面任何一條。
+    // 失敗只收掉出事那條（例外當下的 AcceptSocket），然後重新排下一次接受；不重排的話之後的連線全都收不到。
+    private void AcceptAndResume(object? sender, SocketAsyncEventArgs e)
+    {
+        var resume = false;
+        var restartFailures = 0;
+        while (true)
+        {
+            try
+            {
+                if (resume)
+                    BaseStartAccept(this, e);
+                else
+                    BaseAcceptCompleted(this, sender, e);
+                return;
+            }
+            catch (Exception ex)
+            {
+                var failed = e.AcceptSocket;
+                if (!Stopping)
+                    ReportAcceptFailure(ex, failed == null ? "while waiting for connections" : "for one connection; that connection was closed");
+                CloseFailedConnection(failed);
+                if (Stopping)
+                    return;
+                if (failed == null && ++restartFailures >= MaxAcceptRestartFailures)
+                {
+                    acceptFailure = ex;
+                    ReportAcceptFailure(ex, "repeatedly and stopped accepting connections; restart it from the settings window", always: true);
+                    return;
+                }
+
+                resume = true;
+            }
+        }
+    }
+
+    // 已經交給 session 的就連 session 一起收掉；Connect 中途擲例外的 session 還沒連上，Disconnect 不會動它，要自己移出清單。
+    private void CloseFailedConnection(Socket? failed)
+    {
+        if (failed == null)
+            return;
+        try
+        {
+            foreach (var session in Sessions.Values)
+            {
+                if (!ReferenceEquals(session.Socket, failed))
+                    continue;
+                if (session.IsConnected)
+                    session.Disconnect();
+                Sessions.TryRemove(session.Id, out _);
+                break;
+            }
+        }
+        catch (Exception ex)
+        {
+            ReportAcceptFailure(ex, "while closing a failed connection");
+        }
+        finally
+        {
+            try { failed.Dispose(); } catch { }
         }
     }
 
     // base.Stop 只關得掉當時已經連上的連線；還在接的那條要在這裡關，否則停止（卸載）之後它仍會回呼進來。
-    private void CloseLeftovers(Socket? accepted, bool handled)
+    private void CloseLeftovers(Socket? accepted)
     {
         try
         {
-            var stopped = Stopping;
-            if (stopped)
-            {
-                foreach (var session in Sessions.Values)
-                    session.Disconnect();
-            }
-
-            if (stopped || !handled)
-                accepted?.Dispose();
+            if (!Stopping)
+                return;
+            foreach (var session in Sessions.Values)
+                session.Disconnect();
+            accepted?.Dispose();
         }
         catch (Exception ex)
         {
-            ReportAcceptFailure(ex);
+            ReportAcceptFailure(ex, "while closing connections during stop");
         }
     }
 
-    private void ReportAcceptFailure(Exception ex)
+    private void ReportAcceptFailure(Exception ex, string context, bool always = false)
     {
         try
         {
-            Logger.Log(LogLevel.Error,
-                       $"Overlay WebSocket server failed to accept a connection; restart it from the settings window if overlays cannot connect: {ex}");
+            var n = always ? 0 : Interlocked.Increment(ref loggedAcceptFailures);
+            if (n > MaxLoggedAcceptFailures)
+                return;
+            var tail = n == MaxLoggedAcceptFailures ? " (further accept failures are not logged)" : "";
+            Logger.Log(LogLevel.Error, $"Overlay WebSocket server failed {context}{tail}: {ex}");
         }
         catch { }
     }
