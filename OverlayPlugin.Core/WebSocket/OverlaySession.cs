@@ -22,9 +22,11 @@ internal class OverlaySession : WsSession
     private ILogger Logger { get; }
     private OverlayOriginPolicy Origins { get; }
     private ISocketHandler? Handler { get; set; }
+    private readonly WsReceiveAligner receive;
 
     public OverlaySession(WsServer server, TinyIoCContainer container) : base(server)
     {
+        receive = new WsReceiveAligner((buffer, offset, size) => base.OnReceived(buffer, offset, size));
         Dispatcher = container.Resolve<EventDispatcher>();
         Repository = container.Resolve<FFXIVRepository>();
         Logger = container.Resolve<ILogger>();
@@ -71,7 +73,7 @@ internal class OverlaySession : WsSession
     {
         try
         {
-            base.OnReceived(buffer, offset, size);
+            receive.Feed(buffer, offset, size);
         }
         catch (Exception ex)
         {
@@ -104,6 +106,7 @@ internal class OverlaySession : WsSession
 
     public override void OnWsConnected(HttpRequest request)
     {
+        receive.Handshaked = true;
         try
         {
             Logger.Log(LogLevel.Debug, $"Overlay WebSocket session with Id {Id} connected!");
