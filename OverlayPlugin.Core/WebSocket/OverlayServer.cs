@@ -26,7 +26,7 @@ internal class OverlayServer : WsServer
     }
 
     // 這三個成員是 NetCoreServer 8.0.7 的私有成員（csproj 鎖死此版），換套件版本時要重驗；
-    // 前兩個對不上的話伺服器會啟動失敗並顯示在設定頁，StartAccept 對不上＝第一次接受失敗後停止接受並顯示在設定頁。
+    // 前兩個對不上的話伺服器會啟動失敗並顯示在設定頁，StartAccept 對不上＝第一次接受失敗後，恢復接受連續失敗到上限就停止接受並顯示在設定頁。
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_acceptorEventArg")]
     private static extern ref SocketAsyncEventArgs AcceptorEventArg(TcpServer server);
 
@@ -36,7 +36,7 @@ internal class OverlayServer : WsServer
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "StartAccept")]
     private static extern void BaseStartAccept(TcpServer server, SocketAsyncEventArgs e);
 
-    // 連續幾次「連線還沒接到就失敗」（等新連線這一步本身壞了）才放棄接受。
+    // 同一輪裡「等新連線這一步」或「恢復接受」連續失敗幾次才放棄接受。
     private const int MaxAcceptRestartFailures = 3;
     private const int MaxLoggedAcceptFailures = 20;
     private int loggedAcceptFailures;
@@ -85,7 +85,13 @@ internal class OverlayServer : WsServer
 
     // 基底接到一條就接著等下一條，同步完成時遞迴處理，所以例外可能來自後面任何一條。
     // 失敗只收掉出事那條（例外當下的 AcceptSocket），然後重新排下一次接受；不重排的話之後的連線全都收不到。
-    private void AcceptAndResume(object? sender, SocketAsyncEventArgs e)
+    // 不變式：恢復接受（resume）擲例外一律計數，不看 AcceptSocket，保證在上限內停下而不在 IO 執行緒上空轉。
+    private void AcceptAndResume(object? sender, SocketAsyncEventArgs e) =>
+        AcceptAndResume(sender, e, static (s, x, ev) => BaseAcceptCompleted(s, x, ev), static (s, ev) => BaseStartAccept(s, ev));
+
+    // 兩個基底呼叫可替換，只為了離線測試能模擬別的 NetCoreServer 版本的行為。
+    internal void AcceptAndResume(object? sender, SocketAsyncEventArgs e,
+        Action<TcpServer, object?, SocketAsyncEventArgs> acceptCompleted, Action<TcpServer, SocketAsyncEventArgs> startAccept)
     {
         var resume = false;
         var restartFailures = 0;
@@ -94,9 +100,9 @@ internal class OverlayServer : WsServer
             try
             {
                 if (resume)
-                    BaseStartAccept(this, e);
+                    startAccept(this, e);
                 else
-                    BaseAcceptCompleted(this, sender, e);
+                    acceptCompleted(this, sender, e);
                 return;
             }
             catch (Exception ex)
@@ -105,9 +111,11 @@ internal class OverlayServer : WsServer
                 if (!Stopping)
                     ReportAcceptFailure(ex, failed == null ? "while waiting for connections" : "for one connection; that connection was closed");
                 CloseFailedConnection(failed);
+                // 已經關掉了；不清的話，不先清 AcceptSocket 的基底會拿這條已關的 socket 去接下一條。
+                e.AcceptSocket = null;
                 if (Stopping)
                     return;
-                if (failed == null && ++restartFailures >= MaxAcceptRestartFailures)
+                if ((resume || failed == null) && ++restartFailures >= MaxAcceptRestartFailures)
                 {
                     acceptFailure = ex;
                     ReportAcceptFailure(ex, "repeatedly and stopped accepting connections; restart it from the settings window", always: true);
