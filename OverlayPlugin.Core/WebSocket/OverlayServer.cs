@@ -85,7 +85,8 @@ internal class OverlayServer : WsServer
 
     // 基底接到一條就接著等下一條，同步完成時遞迴處理，所以例外可能來自後面任何一條。
     // 失敗只收掉出事那條（例外當下的 AcceptSocket），然後重新排下一次接受；不重排的話之後的連線全都收不到。
-    // 不變式：恢復接受（resume）擲例外一律計數，不看 AcceptSocket，保證在上限內停下而不在 IO 執行緒上空轉。
+    // 不變式：恢復接受（resume）擲例外一律計數，保證在上限內停下而不在 IO 執行緒上空轉；
+    // 唯一例外是出事那條是已連上的真連線（Connect 中途失敗）：每次都耗掉一條排隊的連線、不會空轉，比照單一連線失敗不計數。
     private void AcceptAndResume(object? sender, SocketAsyncEventArgs e) =>
         AcceptAndResume(sender, e, static (s, x, ev) => BaseAcceptCompleted(s, x, ev), static (s, ev) => BaseStartAccept(s, ev));
 
@@ -108,6 +109,7 @@ internal class OverlayServer : WsServer
             catch (Exception ex)
             {
                 var failed = e.AcceptSocket;
+                var realConnection = failed is { Connected: true };
                 if (!Stopping)
                     ReportAcceptFailure(ex, failed == null ? "while waiting for connections" : "for one connection; that connection was closed");
                 CloseFailedConnection(failed);
@@ -115,7 +117,7 @@ internal class OverlayServer : WsServer
                 e.AcceptSocket = null;
                 if (Stopping)
                     return;
-                if ((resume || failed == null) && ++restartFailures >= MaxAcceptRestartFailures)
+                if ((resume || failed == null) && !realConnection && ++restartFailures >= MaxAcceptRestartFailures)
                 {
                     acceptFailure = ex;
                     ReportAcceptFailure(ex, "repeatedly and stopped accepting connections; restart it from the settings window", always: true);
